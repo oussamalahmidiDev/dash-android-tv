@@ -70,6 +70,9 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     var liveGroup by mutableStateOf<String?>(null); private set
     var catalog by mutableStateOf<String?>(null); private set
     var classify by mutableStateOf(false); private set
+    var recentSearches by mutableStateOf<List<String>>(emptyList()); private set
+    var defaultQuality by mutableStateOf("1080p"); private set
+    var defaultSubtitleLanguage by mutableStateOf("English"); private set
 
     init {
         viewModelScope.launch {
@@ -83,6 +86,9 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
                 progress = saved.progress
                 recentChannels = saved.recentChannels
                 p2p = saved.p2p
+                recentSearches = saved.recentSearches
+                defaultQuality = saved.defaultQuality
+                defaultSubtitleLanguage = saved.defaultSubtitleLanguage
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -379,15 +385,46 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
                 val disabledKeys = addons.filterNot(Addon::enabled).mapTo(hashSetOf(), Addon::key)
                 val cached = library.searchCached(local, shelves, term, disabledKeys)
                 results = cached
+                if (cached.isNotEmpty()) addRecentSearch(term)
                 if (addons.any { addon -> addon.enabled && addon.catalogs.any(Catalog::search) }) {
                     delay(200)
                     val found = library.searchAddons(addons, term)
                     results = (cached + found).distinctBy(Title::key)
+                    if (results.isNotEmpty()) addRecentSearch(term)
                 }
             } finally {
                 if (isActive) searching = false
             }
         }
+    }
+
+    fun addRecentSearch(text: String) {
+        val term = text.trim()
+        if (term.length < 2) return
+        val updated = (listOf(term) + recentSearches.filterNot { it.equals(term, ignoreCase = true) }).take(10)
+        recentSearches = updated
+        viewModelScope.launch { attempt { library.saveRecentSearches(updated) } }
+    }
+
+    fun clearRecentSearches() {
+        recentSearches = emptyList()
+        viewModelScope.launch { attempt { library.saveRecentSearches(emptyList()) } }
+    }
+
+    fun removeRecentSearch(term: String) {
+        val updated = recentSearches.filterNot { it.equals(term, ignoreCase = true) }
+        recentSearches = updated
+        viewModelScope.launch { attempt { library.saveRecentSearches(updated) } }
+    }
+
+    fun updateDefaultQuality(quality: String) {
+        defaultQuality = quality
+        viewModelScope.launch { attempt { library.saveDefaultQuality(quality) } }
+    }
+
+    fun updateDefaultSubtitleLanguage(lang: String) {
+        defaultSubtitleLanguage = lang
+        viewModelScope.launch { attempt { library.saveDefaultSubtitleLanguage(lang) } }
     }
 
     val continueWatching by derivedStateOf {
@@ -448,7 +485,7 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         }
     }
 
-    fun pickSources(episode: Episode?) {
+    fun pickSources(episode: Episode?, force: Boolean = false) {
         val title = details?.title ?: return
         sourceJob?.cancel()
         details = details?.copy(episode = episode, showSources = true, findingSources = true,
@@ -456,7 +493,7 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         sourceJob = viewModelScope.launch {
             try {
                 var completed = 0
-                library.sources(addons, local, title, episode) { batch, total ->
+                library.sources(addons, local, title, episode, force = force) { batch, total ->
                     withContext(Dispatchers.Main) {
                         completed++
                         details = details?.let {
@@ -465,6 +502,71 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
                     }
                 }
                 details = details?.copy(findingSources = false)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                details = details?.copy(findingSources = false, error = failure.display("Couldn’t load streams."))
+            }
+        }
+    }
+
+    fun playEpisodeAuto(title: Title, episode: Episode?) {
+        if (title.kind == Kind.LIVE) {
+            open(title)
+            return
+        }
+        val key = playbackKey(title, episode)
+        val resume = getResume(title, episode)
+        val savedSource = resume?.source ?: lastChosenSources[key]
+        if (savedSource != null && (savedSource.url != null || p2p)) {
+            val targetPos = resume?.takeIf(Resume::canResume)?.position ?: 0L
+            start(title, episode, savedSource, targetPos)
+            return
+        }
+
+        val cached = library.getCachedSources(title, episode)
+        if (cached != null) {
+            val best = pickBestSource(cached, defaultQuality, p2p)
+            if (best != null) {
+                rememberSource(title, episode, best)
+                start(title, episode, best, 0L)
+                return
+            }
+        }
+
+        sourceJob?.cancel()
+        details = (details ?: Details(title, loading = false)).copy(
+            episode = episode, showSources = true, findingSources = true,
+            sources = emptyList(), error = null, sourceProgress = null
+        )
+        sourceJob = viewModelScope.launch {
+            try {
+                var autoPlayed = false
+                var completed = 0
+                library.sources(addons, local, title, episode) { batch, total ->
+                    withContext(Dispatchers.Main) {
+                        completed++
+                        val current = details ?: return@withContext
+                        val combined = current.sources + batch
+                        details = current.copy(sources = combined, sourceProgress = completed.toFloat() / total)
+                        if (!autoPlayed && details?.episode?.id == episode?.id) {
+                            val best = pickBestSource(combined, defaultQuality, p2p)
+                            if (best != null) {
+                                val qMatch = sourceQuality(best)?.equals(defaultQuality, ignoreCase = true) == true
+                                if (qMatch || completed == total) {
+                                    autoPlayed = true
+                                    selectSource(best)
+                                }
+                            }
+                        }
+                    }
+                }
+                details = details?.copy(findingSources = false)
+                if (!autoPlayed && details?.episode?.id == episode?.id) {
+                    val all = details?.sources.orEmpty()
+                    val best = pickBestSource(all, defaultQuality, p2p)
+                    if (best != null) selectSource(best)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -560,7 +662,7 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
             sourceJob = viewModelScope.launch {
                 try {
                     val sources = library.sources(addons, local, title, resume.episode)
-                    val best = sources.firstOrNull { it.url != null || p2p }
+                    val best = pickBestSource(sources, defaultQuality, p2p)
                     details = details?.copy(findingSources = false, sources = sources)
                     targetResumePosition = targetPos
                     if (best != null) selectSource(best)

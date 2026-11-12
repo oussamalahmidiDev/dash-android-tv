@@ -70,6 +70,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -102,22 +103,26 @@ private val directFileExtensions = setOf(
     "m3u8", "mpd", "ism", "isml", "mp4", "m4v", "mkv", "webm", "mov", "ts", "m2ts", "avi"
 )
 
-private fun direct(source: Source): Prepared {
+private fun direct(context: Context, source: Source): Prepared {
     val url = Network.checked(checkNotNull(source.url), source.allowHttp)
-    val client = Network.client(source.allowHttp).newBuilder().addNetworkInterceptor { chain ->
-        val request = chain.request()
-        val target = request.url
-        val sameOrigin = target.scheme == url.scheme && target.host == url.host && target.port == url.port
-        val builder = request.newBuilder()
-        source.headers.forEach { (name, value) ->
-            if (sameOrigin) builder.header(name, value) else builder.removeHeader(name)
-        }
-        chain.proceed(builder.build())
-    }.build()
+    val client = Network.client(source.allowHttp).newBuilder()
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .addInterceptor { chain ->
+            val request = chain.request()
+            val builder = request.newBuilder()
+            if (request.header("User-Agent") == null) {
+                builder.header("User-Agent", "Mozilla/5.0 (Linux; Android TV; DASH)")
+            }
+            source.headers.forEach { (name, value) ->
+                builder.header(name, value)
+            }
+            chain.proceed(builder.build())
+        }.build()
     val extension = url.encodedPath.substringAfterLast('.').lowercase(Locale.ROOT)
     val type = source.mime ?: if (extension in directFileExtensions) null else attempt {
         val call = client.newCall(Request.Builder().head().url(url).build())
-        call.timeout().timeout(1500, TimeUnit.MILLISECONDS)
+        call.timeout().timeout(2000, TimeUnit.MILLISECONDS)
         call.execute().use { response ->
             val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
             if (!response.isSuccessful) null else when (contentType) {
@@ -129,7 +134,10 @@ private fun direct(source: Source): Prepared {
     }
     val item = MediaItem.Builder().setUri(url.toString()).setMimeType(type)
         .setSubtitleConfigurations(subtitleConfigurations(source)).build()
-    return Prepared(item, OkHttpDataSource.Factory(client))
+    val okHttp = OkHttpDataSource.Factory(client)
+        .setUserAgent("Mozilla/5.0 (Linux; Android TV; DASH)")
+    val factory = DefaultDataSource.Factory(context, okHttp)
+    return Prepared(item, factory)
 }
 
 private fun subtitleConfigurations(source: Source) = source.subtitles.mapNotNull { subtitle ->
@@ -216,7 +224,7 @@ internal fun PlaybackScreen(
         problem = null
         try {
             if (activeSource.url != null) {
-                prepared = withContext(Dispatchers.IO) { direct(activeSource) }
+                prepared = withContext(Dispatchers.IO) { direct(context, activeSource) }
             } else {
                 TorrentEngine.exclusive.withLock {
                     // Assignment inside the IO block keeps a reference available for cancellation.
@@ -510,6 +518,30 @@ private fun Video(
             val matching = allAvailable.firstOrNull { it.url == rememberedUrl }
             if (matching != null) {
                 selectExternalSubtitle(matching)
+            }
+        } else if (model.defaultSubtitleLanguage != "Off") {
+            val preferredLang = model.defaultSubtitleLanguage
+            val matching = allAvailable.firstOrNull {
+                normalizeLanguage(it.language).equals(preferredLang, ignoreCase = true)
+            }
+            if (matching != null) {
+                selectExternalSubtitle(matching)
+            }
+        }
+    }
+
+    LaunchedEffect(tracks, selectedSubtitleUrl) {
+        if (selectedSubtitleUrl == null && model.defaultSubtitleLanguage != "Off") {
+            val preferredLang = model.defaultSubtitleLanguage
+            val hasSelected = embeddedSubtitleOptions.any { it.selected }
+            if (!hasSelected) {
+                val matching = embeddedSubtitleOptions.firstOrNull {
+                    it.language.equals(preferredLang, ignoreCase = true) ||
+                        it.label.contains(preferredLang, ignoreCase = true)
+                }
+                if (matching != null) {
+                    selectEmbeddedSubtitle(matching)
+                }
             }
         }
     }
@@ -1505,6 +1537,34 @@ internal fun liveRewindTarget(currentPosition: Long, rewindAmountMs: Long = Live
 internal fun liveAdvanceTarget(currentPosition: Long, liveEdgePosition: Long, advanceAmountMs: Long = 10_000L): Long =
     (currentPosition + advanceAmountMs).coerceAtMost(liveEdgePosition)
 
+internal fun pickBestSource(sources: List<Source>, preferredQuality: String, p2p: Boolean): Source? {
+    val playable = sources.filter { it.url != null || p2p }
+    if (playable.isEmpty()) return null
+    val target = preferredQuality.lowercase(Locale.ROOT)
+    val targetScore = qualityScore(target)
+
+    return playable.minWithOrNull(
+        compareBy<Source> {
+            val score = qualityScore(sourceQuality(it))
+            kotlin.math.abs(score - targetScore)
+        }
+        .thenByDescending { it.url != null }
+        .thenByDescending { it.seedCount() ?: 0 }
+    )
+}
+
+private fun qualityScore(qualityStr: String?): Int {
+    val q = qualityStr?.lowercase(Locale.ROOT) ?: return 1080
+    return when {
+        q.contains("4k") || q.contains("2160") -> 2160
+        q.contains("1440") -> 1440
+        q.contains("1080") || q.contains("fhd") -> 1080
+        q.contains("720") || q.contains("hd") -> 720
+        q.contains("480") || q.contains("sd") -> 480
+        else -> 1080
+    }
+}
+
 private fun makePlayer(context: Context, media: Prepared, position: Long): ExoPlayer {
     val loadControl = DefaultLoadControl.Builder()
         .setBufferDurationsMs(
@@ -1513,13 +1573,12 @@ private fun makePlayer(context: Context, media: Prepared, position: Long): ExoPl
             /* bufferForPlaybackMs = */ InitialBufferMs,
             /* bufferForPlaybackAfterRebufferMs = */ RebufferMs
         )
-        .setPrioritizeTimeOverSizeThresholds(true)
+        .setPrioritizeTimeOverSizeThresholds(false)
         .setBackBuffer(LiveRewindMs.toInt(), true)
         .build()
 
     val trackSelector = DefaultTrackSelector(context).apply {
         parameters = buildUponParameters()
-            .setConstrainAudioChannelCountToDeviceCapabilities(true)
             .setAudioOffloadPreferences(
                 TrackSelectionParameters.AudioOffloadPreferences.Builder()
                     .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
@@ -1529,7 +1588,6 @@ private fun makePlayer(context: Context, media: Prepared, position: Long): ExoPl
     }
 
     val renderersFactory = DefaultRenderersFactory(context)
-        .setEnableAudioTrackPlaybackParams(true)
         .setEnableDecoderFallback(true)
 
     val player = ExoPlayer.Builder(context, renderersFactory)

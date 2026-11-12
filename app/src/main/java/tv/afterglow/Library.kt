@@ -25,7 +25,10 @@ internal data class LocalLibrary(
 
 internal data class SavedLibrary(
     val local: LocalLibrary, val addons: List<Addon>, val shelves: List<Shelf>,
-    val favorites: List<Title>, val progress: List<Resume>, val p2p: Boolean, val recentChannels: List<RecentChannel>
+    val favorites: List<Title>, val progress: List<Resume>, val p2p: Boolean, val recentChannels: List<RecentChannel>,
+    val recentSearches: List<String> = emptyList(),
+    val defaultQuality: String = "1080p",
+    val defaultSubtitleLanguage: String = "English"
 )
 
 internal class Library(context: Context) {
@@ -57,10 +60,14 @@ internal class Library(context: Context) {
             ?: store.load<List<String>>("recent-channels").orEmpty().mapIndexed { index, id ->
                 RecentChannel(id, -index.toLong())
             }
+        val recentSearches = store.load<List<String>>("recent-searches") ?: emptyList()
+        val defaultQuality = store.load<String>("default-quality") ?: "1080p"
+        val defaultSubtitleLanguage = store.load<String>("default-subtitle-lang") ?: "English"
         SavedLibrary(local, restoreAddons(), store.load("shelves") ?: emptyList(),
             store.list("favorite/").map { json.decodeFromString<Title>(it) },
             store.list("progress/").map { json.decodeFromString<Resume>(it) }.sortedByDescending(Resume::updated),
-            store.load("p2p") ?: false, recents)
+            store.load("p2p") ?: false, recents,
+            recentSearches, defaultQuality, defaultSubtitleLanguage)
     }
 
     private suspend fun restoreAddons(): List<Addon> {
@@ -189,11 +196,37 @@ internal class Library(context: Context) {
         )
     }
 
+    suspend fun saveRecentSearches(searches: List<String>) = io { store.change("recent-searches" to json.encodeToString(searches)) }
+
+    suspend fun saveDefaultQuality(quality: String) = io { store.change("default-quality" to json.encodeToString(quality)) }
+    suspend fun saveDefaultSubtitleLanguage(lang: String) = io { store.change("default-subtitle-lang" to json.encodeToString(lang)) }
+
+    private val sourcesCache = mutableMapOf<String, Pair<Long, List<Source>>>()
+
+    fun getCachedSources(title: Title, episode: Episode?): List<Source>? {
+        val key = playbackKey(title, episode)
+        val cached = sourcesCache[key] ?: return null
+        return if (System.currentTimeMillis() - cached.first < 1_800_000L) cached.second else null
+    }
+
+    fun clearSourcesCache() {
+        sourcesCache.clear()
+    }
+
     suspend fun sources(
         addons: List<Addon>, local: LocalLibrary, title: Title, episode: Episode?,
+        force: Boolean = false,
         onBatch: (suspend (List<Source>, Int) -> Unit)? = null
     ): List<Source> = io {
         val id = episode?.id ?: title.id
+        val key = playbackKey(title, episode)
+        if (!force && !title.iptv) {
+            val cached = sourcesCache[key]
+            if (cached != null && System.currentTimeMillis() - cached.first < 1_800_000L) {
+                onBatch?.invoke(cached.second, 1)
+                return@io cached.second
+            }
+        }
         if (title.iptv) {
             val entry = local.entryIndex[id.removePrefix("iptv:")] ?: return@io emptyList()
             val sources = listOf(Source("IPTV", entry.title, url = entry.url, mime = entry.mime,
@@ -211,7 +244,11 @@ internal class Library(context: Context) {
         if (responses.isNotEmpty() && responses.all { it == null }) {
             throw FeedError("The add-ons couldn’t load streams. Try again.")
         }
-        responses.filterNotNull().flatten()
+        val result = responses.filterNotNull().flatten()
+        if (result.isNotEmpty()) {
+            sourcesCache[key] = System.currentTimeMillis() to result
+        }
+        result
     }
 
     suspend fun fetchSubtitles(

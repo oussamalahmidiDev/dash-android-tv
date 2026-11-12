@@ -1,3 +1,29 @@
+# DASH 2.0.9 — HTTP Streaming Fix, Search History, Source Caching & Auto-Selection
+
+DASH 2.0.9 resolves continuous HTTP stream playback freezes, introduces search history with quick clearing, caches discovered sources for instant title loading, and adds default quality (1080p FHD default) and subtitle language preferences that automatically pick and play the best source and subtitles.
+
+## 🐛 HTTP Streaming Playback Fix
+- Fixed an issue where progressive HTTP streams would buffer and render seek preview frames but fail to continuously play. Media3 audio track channel mapping and load control thresholds were reconfigured to ensure audio clock progression and seamless video playback across all Android TV audio output configurations (including stereo downmix and passthrough bitstreams).
+- Standardized Android TV User-Agent headers, enabled SSL redirect following, and wrapped data sources in `DefaultDataSource` with OkHttp fallback.
+
+## 🔍 Search History & Quick Searches
+- Added a "Recent searches" section on the Search screen when the search bar is idle.
+- Added a "Clear history" button to remove search history in one click.
+- Selecting any recent search chip immediately executes the search.
+
+## ⚡ Source Caching & Instant Playback
+- Discovered streaming and torrent sources are now cached in memory with a 30-minute TTL, eliminating duplicate network queries when navigating titles or switching episodes.
+- Selecting "Try again" in the source picker automatically bypasses cache to force a fresh search.
+
+## ⚙️ Default Player Settings & Auto Source/Subtitle Selection
+- **Default Playback Quality:** Configurable in Settings > Advanced (defaults to `1080p (FHD)`, with `4K (UHD)` and `720p (HD)` options).
+- **Default Subtitle Language:** Configurable in Settings > Advanced (defaults to `English`, with `Spanish`, `French`, `German`, `Arabic`, and `Off`).
+- Selecting an episode or title automatically resolves the best source matching your chosen quality and starts playback directly.
+- Matching subtitles (both embedded container tracks and external add-on subtitles) are automatically enabled on playback start.
+- Added a dedicated "Choose a source" action button on title details for manual source selection when desired.
+
+---
+
 # DASH 2.0.8 — Add-on Management, Daily Catalog Refresh & Player Controls
 
 DASH 2.0.8 simplifies add-on configuration with in-app edit and enable/disable controls, automates daily catalog updates, displays source URLs by default, and adds a dedicated close button to exit playback cleanly.

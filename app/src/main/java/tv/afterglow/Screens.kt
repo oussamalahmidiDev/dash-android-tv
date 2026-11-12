@@ -387,12 +387,45 @@ internal fun SettingsScreen(
                     }
                 }
                 SettingsSection.PLAYBACK -> {
+                    item("playback-quality-title") {
+                        Heading("Default playback quality", size = 23)
+                        Muted("Automatically choose this resolution when opening titles or episodes.")
+                    }
+                    item("playback-quality-actions") {
+                        val qualities = listOf("1080p" to "1080p (FHD)", "4K" to "4K (UHD)", "720p" to "720p (HD)")
+                        Row(Modifier.focusRequester(sectionEntry), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            qualities.forEach { (q, label) ->
+                                val selected = model.defaultQuality.equals(q, ignoreCase = true)
+                                Action(label, if (selected) TvGlyph.CHECK else TvGlyph.PLAY, "settings/quality/$q",
+                                    primary = selected) {
+                                    model.updateDefaultQuality(q)
+                                }
+                            }
+                        }
+                    }
+                    item("playback-subtitles-title") {
+                        Heading("Default subtitle language", size = 23)
+                        Muted("Automatically enable subtitles matching this language on playback.")
+                    }
+                    item("playback-subtitles-actions") {
+                        val subtitles = listOf("English", "Spanish", "French", "German", "Arabic", "Off")
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            subtitles.forEach { lang ->
+                                val selected = model.defaultSubtitleLanguage.equals(lang, ignoreCase = true)
+                                Action(lang, if (selected) TvGlyph.CHECK else TvGlyph.SUBTITLES, "settings/subtitle/$lang",
+                                    primary = selected) {
+                                    model.updateDefaultSubtitleLanguage(lang)
+                                }
+                            }
+                        }
+                    }
                     item("p2p-copy") {
+                        Spacer(Modifier.height(4.dp))
                         Heading("Peer-to-peer playback", size = 23)
                         Muted("When you play a torrent, peers can see your connection IP and receive pieces uploaded by this TV.")
                     }
                     item("p2p-actions") {
-                        Row(Modifier.focusRequester(sectionEntry), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Action(when {
                                 model.p2p -> "Turn off torrents"
                                 confirm -> "Confirm and enable torrents"
@@ -561,7 +594,7 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                                     }
                                 } else if (action != null) {
                                     SpotlightAction(action, TvGlyph.PLAY, "detail/watch", preferred = true) {
-                                        model.pickSources(first.takeIf { title.kind == Kind.SERIES })
+                                        model.playEpisodeAuto(title, first.takeIf { title.kind == Kind.SERIES })
                                     }
                                 }
                                 SpotlightFavorite(favorite, "detail/favorite") { model.toggleFavorite(title) }
@@ -569,6 +602,10 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                             if (resume != null) {
                                 SpotlightAction("Start with different source", TvGlyph.GRID, "detail/sources") {
                                     model.pickSources(resume.episode)
+                                }
+                            } else if (action != null) {
+                                SpotlightAction("Choose a source", TvGlyph.GRID, "detail/sources") {
+                                    model.pickSources(first.takeIf { title.kind == Kind.SERIES })
                                 }
                             }
                         }
@@ -614,7 +651,7 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                                     EpisodeCard(title, episode, episodeWidth,
                                         model.getResume(title, episode)?.canResume == true,
                                         entry.focusProperties { if (seasons.size > 1) up = activeSeasonFocus }) {
-                                        model.pickSources(episode)
+                                        model.playEpisodeAuto(title, episode)
                                     }
                                 }
                             }
@@ -729,7 +766,7 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
                         }
                     }
                     Action("Try again", TvGlyph.RETRY, "detail/retry", preferred = title.iptv || hasStreamAddon) {
-                        model.pickSources(detail.episode)
+                        model.pickSources(detail.episode, force = true)
                     }
                 }
             }

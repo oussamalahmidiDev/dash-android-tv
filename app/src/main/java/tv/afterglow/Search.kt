@@ -123,6 +123,7 @@ internal fun SearchScreen(model: AfterglowViewModel) {
                             keyboard?.hide()
                             grid.requestScrollToItem(0)
                             editing = false
+                            model.addRecentSearch(draft.text)
                         })
                     )
                 } else {
@@ -190,8 +191,58 @@ internal fun SearchScreen(model: AfterglowViewModel) {
                 verticalArrangement = Arrangement.spacedBy(gap)
             ) {
                 when {
-                    model.query.isBlank() -> item("hint") {
-                        Muted("Search across your IPTV playlist and add-ons.")
+                    model.query.isBlank() -> {
+                        if (model.recentSearches.isNotEmpty()) {
+                            item("recent-searches-header") {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Glyph(TvGlyph.CLOCK, Fog, Modifier.size(18.dp))
+                                        Heading("Recent searches", size = 18)
+                                    }
+                                    Action("Clear history", TvGlyph.TRASH, "search/clear-history") {
+                                        model.clearRecentSearches()
+                                    }
+                                }
+                            }
+                            item("recent-searches-list") {
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth().focusGroup(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    model.recentSearches.forEachIndexed { index, term ->
+                                        RemoteButton(
+                                            "search/recent/$index",
+                                            radius = 18,
+                                            onClick = {
+                                                draft = TextFieldValue(term, TextRange(term.length))
+                                                editing = false
+                                                keyboard?.hide()
+                                                model.search(term)
+                                            }
+                                        ) { focused ->
+                                            Row(
+                                                Modifier.background(if (focused) Porcelain else Slate, RoundedCornerShape(18.dp))
+                                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                            ) {
+                                                Glyph(TvGlyph.CLOCK, if (focused) Ink else Fog, Modifier.size(15.dp))
+                                                Text(term, color = if (focused) Ink else Porcelain, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            item("hint") {
+                                Muted("Search across your IPTV playlist and add-ons.")
+                            }
+                        }
                     }
                     results.isNotEmpty() -> if (!editing) item("favorites-hint") {
                         Muted("Hold Select on a result to add or remove it from favorites.")
