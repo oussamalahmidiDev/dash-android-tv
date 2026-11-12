@@ -24,7 +24,7 @@ internal enum class Tab(val title: String) {
 }
 
 internal enum class SettingsSection(val label: String) {
-    IPTV("IPTV"), ADDONS("Stremio add-ons"), PLAYBACK("Advanced")
+    IPTV("IPTV"), ADDONS("Add-ons"), PLAYBACK("Advanced")
 }
 internal enum class StatusPhase { WORKING, SUCCESS, ERROR }
 internal data class SettingsStatus(val section: SettingsSection, val message: String, val phase: StatusPhase)
@@ -90,7 +90,11 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
             } finally {
                 ready = true
             }
-            if (!needsSetup) loadCinemetaCatalogs()
+            if (!needsSetup) {
+                loadCinemetaCatalogs()
+                checkDailyCatalogRefresh()
+                startDailyCatalogRefreshLoop()
+            }
         }
     }
 
@@ -115,9 +119,49 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
             if (errors.isEmpty()) {
                 library.completeSetup()
                 needsSetup = false
-                viewModelScope.launch { loadCinemetaCatalogs() }
+                viewModelScope.launch {
+                    loadCinemetaCatalogs()
+                    checkDailyCatalogRefresh()
+                    startDailyCatalogRefreshLoop()
+                }
             }
         }
+
+    private var dailyRefreshJob: Job? = null
+
+    private suspend fun checkDailyCatalogRefresh() {
+        if (addons.none(Addon::enabled)) return
+        val last = library.lastCatalogRefresh()
+        val now = System.currentTimeMillis()
+        if (now - last >= 86_400_000L) {
+            try {
+                val (updated, failed) = library.shelves(addons, shelves)
+                if (updated.isNotEmpty()) {
+                    library.saveAddons(addons, updated)
+                    shelves = updated
+                }
+                if (failed < updated.size) {
+                    library.saveCatalogRefresh(now)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Keep cached catalogs on daily refresh failure
+            }
+        }
+    }
+
+    private fun startDailyCatalogRefreshLoop() {
+        dailyRefreshJob?.cancel()
+        dailyRefreshJob = viewModelScope.launch {
+            while (isActive) {
+                delay(3_600_000L)
+                if (!needsSetup) {
+                    attempt { checkDailyCatalogRefresh() }
+                }
+            }
+        }
+    }
 
     private suspend fun loadCinemetaCatalogs() {
         val addon = addons.firstOrNull { it.url == CINEMETA_MANIFEST } ?: return
@@ -210,6 +254,37 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
             else "Added ${addon.name}."
         }
 
+    fun toggleAddon(addon: Addon) = change("Couldn’t update the add-on.") {
+        val nextEnabled = !addon.enabled
+        val updated = addon.copy(enabled = nextEnabled)
+        val next = addons.map { if (it.key == addon.key) updated else it }
+        addons = next
+        library.saveAddons(next, shelves)
+        if (nextEnabled) {
+            val hasCatalogs = addon.catalogs.any { it.required.isEmpty() }
+            val missing = hasCatalogs && shelves.none { it.id.startsWith("${addon.key}/") }
+            if (missing) {
+                attempt { refreshCatalogsInternal() }
+            }
+        }
+        notice = if (nextEnabled) "Enabled ${addon.name}." else "Disabled ${addon.name}."
+    }
+
+    fun updateAddon(addon: Addon, newUrl: String, http: Boolean, success: () -> Unit) =
+        settingsChange(SettingsSection.ADDONS, "Updating add-on…", "Couldn’t update this add-on. Check its URL and try again.") {
+            val updated = library.install(newUrl, http).copy(enabled = addon.enabled)
+            val next = addons.map { if (it.key == addon.key) updated else it }.distinctBy(Addon::key)
+            val hasCatalogs = updated.catalogs.any { it.required.isEmpty() }
+            val retained = shelves.filterNot { it.id.startsWith("${addon.key}/") }
+            library.saveAddons(next, retained)
+            addons = next
+            shelves = retained
+            success()
+            val catalogFailed = hasCatalogs && updated.enabled && refreshCatalogsInternal() > 0
+            if (catalogFailed) "Updated ${updated.name}. Some catalogs couldn’t refresh."
+            else "Updated ${updated.name}."
+        }
+
     fun removeAddon(addon: Addon) = change("Couldn’t remove the add-on.") {
         val next = addons.filterNot { it.key == addon.key }
         val nextShelves = shelves.filterNot { it.id.startsWith("${addon.key}/") }
@@ -221,7 +296,9 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
 
     fun refreshCatalogs() =
         settingsChange(SettingsSection.ADDONS, "Refreshing catalogs…", "Couldn’t refresh add-on catalogs.") {
-            if (refreshCatalogsInternal() > 0) "Some catalogs couldn’t refresh. Saved titles are still available."
+            val failed = refreshCatalogsInternal()
+            library.saveCatalogRefresh(System.currentTimeMillis())
+            if (failed > 0) "Some catalogs couldn’t refresh. Saved titles are still available."
             else "Catalogs refreshed."
         }
 
@@ -299,9 +376,10 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         searchJob = viewModelScope.launch {
             try {
                 delay(180)
-                val cached = library.searchCached(local, shelves, term)
+                val disabledKeys = addons.filterNot(Addon::enabled).mapTo(hashSetOf(), Addon::key)
+                val cached = library.searchCached(local, shelves, term, disabledKeys)
                 results = cached
-                if (addons.any { addon -> addon.catalogs.any(Catalog::search) }) {
+                if (addons.any { addon -> addon.enabled && addon.catalogs.any(Catalog::search) }) {
                     delay(200)
                     val found = library.searchAddons(addons, term)
                     results = (cached + found).distinctBy(Title::key)

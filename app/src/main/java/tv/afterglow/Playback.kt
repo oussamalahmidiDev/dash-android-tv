@@ -293,9 +293,7 @@ internal fun PlaybackScreen(
                     ))
                 }
                 Box(Modifier.align(Alignment.TopStart).padding(start = BrowseRail, top = 27.dp)) {
-                    IconAction(TvGlyph.BACK, "Back", "player/prepare/back", preferred = files.isEmpty() && error == null, onClick = {
-                        if (error == null) minimize() else stop()
-                    })
+                    IconAction(TvGlyph.CLOSE, "Close player", "player/prepare/close", preferred = files.isEmpty() && error == null, onClick = stop)
                 }
                 if (files.isNotEmpty()) {
                     Column(
@@ -846,8 +844,8 @@ private fun Video(
         if (visible || activeError != null) {
             FocusScope(overlayMemory, if (activeError == null) "video-controls" else "video-error") {
                 Box(Modifier.align(Alignment.TopStart).padding(start = Rail, top = 27.dp)) {
-                    IconAction(if (live) TvGlyph.CLOSE else TvGlyph.BACK,
-                        if (live) "Stop channel" else "Back", "video/back",
+                    IconAction(TvGlyph.CLOSE,
+                        if (live) "Stop channel" else "Close player", "video/close",
                         modifier = Modifier.onPreviewKeyEvent { key ->
                             if (key.type == KeyEventType.KeyDown && key.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_UP) {
                                 visible = false
@@ -855,7 +853,7 @@ private fun Video(
                                 true
                             } else false
                         },
-                        onClick = if (live || activeError != null) exit else minimize)
+                        onClick = exit)
                 }
                 Column(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(

@@ -46,12 +46,15 @@ private val VideoKinds = listOf(Kind.SERIES, Kind.MOVIE)
 
 internal fun continueCatalog(kind: Kind?) = "continue/${kind?.name ?: "all"}"
 
-internal fun browseShelves(addons: List<Shelf>, local: List<Title>): List<Shelf> {
+internal fun browseShelves(addons: List<Shelf>, local: List<Title>, disabledAddonKeys: Set<String> = emptySet()): List<Shelf> {
+    val activeAddons = if (disabledAddonKeys.isEmpty()) addons else addons.filterNot { shelf ->
+        disabledAddonKeys.any { shelf.id.startsWith("$it/") }
+    }
     val groups = local.filter { it.kind in VideoKinds }.groupBy { it.kind to it.group }.map { (key, titles) ->
         val (kind, group) = key
         Shelf("iptv/$kind/${digest(group)}", group, kind, titles)
     }
-    val catalogs = (addons + groups).filter { it.titles.isNotEmpty() }
+    val catalogs = (activeAddons + groups).filter { it.titles.isNotEmpty() }
     val ranked = VideoKinds.mapNotNull { kind ->
         val titles = catalogs.asSequence().filter { it.kind == kind }.flatMap { it.titles.asSequence() }
             .distinctBy(Title::key).take(10).toList()
@@ -170,7 +173,7 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
                     when {
                         model.loadingCinemeta -> "Loading Cinemeta catalogs…"
                         model.addons.any { it.url == CINEMETA_MANIFEST } -> "Refresh your catalogs in Settings to load titles."
-                        else -> "Add a Stremio add-on or an IPTV playlist to start watching."
+                        else -> "Add an add-on or an IPTV playlist to start watching."
                     },
                     if (kind == null && model.addons.isEmpty()) "Add a source" else "Open Settings"
                 ) { model.go(Tab.SETTINGS) }

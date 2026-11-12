@@ -363,7 +363,12 @@ private fun TvApp(model: AfterglowViewModel) {
     val detail = model.details
     val sourceSetup = model.sourceSetup
     val minimized = playback != null && model.playerMinimized
-    val browseShelves = remember(model.shelves, model.local) { browseShelves(model.shelves, model.local.titles) }
+    val disabledAddonKeys = remember(model.addons) {
+        model.addons.filterNot(Addon::enabled).mapTo(hashSetOf(), Addon::key)
+    }
+    val browseShelves = remember(model.shelves, model.local, disabledAddonKeys) {
+        browseShelves(model.shelves, model.local.titles, disabledAddonKeys)
+    }
     val catalog = browseShelves.firstOrNull { it.id == model.catalog }
     val resumeCatalog = Kind.entries.firstOrNull { continueCatalog(it) == model.catalog }
     val showAllResumes = model.catalog == continueCatalog(null)
@@ -504,6 +509,7 @@ private fun Navigation(
         }
         if (expandPlayer != null) {
             IconAction(TvGlyph.EXPAND, "Return to playback", "nav/live-player", onClick = expandPlayer)
+            IconAction(TvGlyph.CLOSE, "Close playback", "nav/close-player", onClick = model::exitPlayback)
         }
     }
 }

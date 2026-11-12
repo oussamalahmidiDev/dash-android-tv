@@ -90,4 +90,25 @@ class FeedsTest {
         assertTrue(addon.supports("stream", "series", "test:1:2"))
         assertFalse(addon.supports("stream", "movie", "tt123"))
     }
+
+    @Test fun disabledAddonBypassesSupportedResources() {
+        val addon = Addon("https://example.test/manifest.json", "Fixture", false, listOf("movie"),
+            listOf("tt"), listOf(Resource("meta"), Resource("stream", listOf("series"), listOf("test:"))),
+            emptyList(), enabled = false)
+        assertFalse(addon.supports("meta", "movie", "tt123"))
+        assertFalse(addon.supports("stream", "series", "test:1:2"))
+
+        val enabled = addon.copy(enabled = true)
+        assertTrue(enabled.supports("meta", "movie", "tt123"))
+        assertTrue(enabled.supports("stream", "series", "test:1:2"))
+    }
+
+    @Test fun browseShelvesFiltersDisabledAddonCatalogs() {
+        val enabledShelf = Shelf("addon1/movie/top", "Top Movies", Kind.MOVIE, listOf(Title("t1", Kind.MOVIE, "Movie 1")))
+        val disabledShelf = Shelf("addon2/movie/trending", "Trending Movies", Kind.MOVIE, listOf(Title("t2", Kind.MOVIE, "Movie 2")))
+        val disabledKeys = setOf("addon2")
+        val shelves = browseShelves(listOf(enabledShelf, disabledShelf), emptyList(), disabledKeys)
+        assertTrue(shelves.any { it.id == "addon1/movie/top" })
+        assertFalse(shelves.any { it.id == "addon2/movie/trending" })
+    }
 }

@@ -214,7 +214,7 @@ internal fun SettingsScreen(
     val playlistHttp = playlist?.allowHttp ?: newPlaylistHttp
     var addonUrl by remember { mutableStateOf("") }
     var addonHttp by rememberSaveable { mutableStateOf(false) }
-    var reveal by remember { mutableStateOf(false) }
+    var editingAddon by remember { mutableStateOf<Addon?>(null) }
     var confirm by remember { mutableStateOf(false) }
     var confirmPlaylistRemoval by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
@@ -224,7 +224,6 @@ internal fun SettingsScreen(
     val status = model.settingsStatus?.takeIf { it.section == section || it.phase == StatusPhase.WORKING }
     val openSection: (SettingsSection) -> Unit = {
         sectionLabel = it.label
-        reveal = false
         confirm = false
         enterSection = true
     }
@@ -277,9 +276,9 @@ internal fun SettingsScreen(
                     item("iptv-fields") {
                         Row(Modifier.focusRequester(sectionEntry), horizontalArrangement = Arrangement.spacedBy(15.dp)) {
                             TvField(playlistUrl, { playlistUrl = it }, "M3U playlist URL", "settings/m3u",
-                                Modifier.weight(1f), secret = !reveal, url = true)
+                                Modifier.weight(1f), url = true)
                             TvField(guideUrl, { guideUrl = it }, "XMLTV guide URL (optional)", "settings/xmltv",
-                                Modifier.weight(1f), secret = !reveal, url = true)
+                                Modifier.weight(1f), url = true)
                         }
                     }
                     item("iptv-toggles") {
@@ -289,7 +288,6 @@ internal fun SettingsScreen(
                                 if (playlist == null) newPlaylistHttp = !playlistHttp
                                 else model.setPlaylistHttp(!playlistHttp)
                             }
-                            Action(if (reveal) "Hide URLs" else "Show URLs", if (reveal) TvGlyph.EYE_OFF else TvGlyph.EYE, "settings/m3u-reveal") { reveal = !reveal }
                         }
                     }
                     item("iptv-controls") {
@@ -312,20 +310,40 @@ internal fun SettingsScreen(
                     }
                 }
                 SettingsSection.ADDONS -> {
+                    val isEditing = editingAddon != null
                     item("addons-title") {
-                        Heading("Stremio add-ons", size = 23)
-                        Muted("Add an add-on using the URL to its manifest.json.")
+                        Heading(if (isEditing) "Edit add-on" else "Add-ons", size = 23)
+                        Muted(if (isEditing) "Update the manifest URL or connection security for ${editingAddon?.name.orEmpty()}."
+                              else "Add an add-on using the URL to its manifest.json.")
                     }
                     item("addons-controls") {
                         Row(Modifier.focusRequester(sectionEntry), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            TvField(addonUrl, { addonUrl = it }, "Manifest URL", "settings/manifest", Modifier.weight(1f),
-                                secret = !reveal, url = true)
-                            Action(if (reveal) "Hide URL" else "Show URL", if (reveal) TvGlyph.EYE_OFF else TvGlyph.EYE, "settings/addon-reveal") { reveal = !reveal }
+                            TvField(addonUrl, { addonUrl = it }, "Manifest URL", "settings/manifest", Modifier.weight(1f), url = true)
                             Action(if (addonHttp) "HTTP allowed" else "HTTPS only", if (addonHttp) TvGlyph.UNLOCK else TvGlyph.LOCK, "settings/addon-http") { addonHttp = !addonHttp }
-                            Action("Install", TvGlyph.DOWNLOAD, "settings/install", enabled = !model.busy && addonUrl.isNotBlank(), primary = true) {
+                            Action(if (isEditing) "Save" else "Install", if (isEditing) TvGlyph.CHECK else TvGlyph.DOWNLOAD,
+                                "settings/install", enabled = !model.busy && addonUrl.isNotBlank(), primary = true) {
                                 keyboard?.hide()
-                                model.installAddon(addonUrl, addonHttp) { addonUrl = "" }
+                                val current = editingAddon
+                                if (current != null) {
+                                    model.updateAddon(current, addonUrl, addonHttp) {
+                                        editingAddon = null
+                                        addonUrl = ""
+                                        addonHttp = false
+                                    }
+                                } else {
+                                    model.installAddon(addonUrl, addonHttp) {
+                                        addonUrl = ""
+                                        addonHttp = false
+                                    }
+                                }
+                            }
+                            if (isEditing) {
+                                Action("Cancel", TvGlyph.CLOSE, "settings/addon-cancel-edit", enabled = !model.busy) {
+                                    editingAddon = null
+                                    addonUrl = ""
+                                    addonHttp = false
+                                }
                             }
                         }
                     }
@@ -337,10 +355,34 @@ internal fun SettingsScreen(
                     items(model.addons, key = Addon::key) { addon ->
                         Row(Modifier.fillMaxWidth().background(Slate).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text(addon.name, color = Porcelain, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(addon.name, color = if (addon.enabled) Porcelain else Fog, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                    if (!addon.enabled) {
+                                        Text("(Disabled)", color = Fog, fontSize = 12.sp)
+                                    }
+                                }
                                 Muted("${addon.catalogs.size} catalogs  /  ${if (addon.allowHttp) "HTTP allowed" else "HTTPS only"}", size = 12)
                             }
-                            Action("Remove", TvGlyph.TRASH, "settings/addon-remove/${addon.key}", enabled = !model.busy) { model.removeAddon(addon) }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Action(if (addon.enabled) "Disable" else "Enable",
+                                    if (addon.enabled) TvGlyph.LOCK else TvGlyph.UNLOCK,
+                                    "settings/addon-toggle/${addon.key}", enabled = !model.busy) {
+                                    model.toggleAddon(addon)
+                                }
+                                Action("Edit", TvGlyph.EDIT, "settings/addon-edit/${addon.key}", enabled = !model.busy) {
+                                    editingAddon = addon
+                                    addonUrl = addon.url
+                                    addonHttp = addon.allowHttp
+                                }
+                                Action("Remove", TvGlyph.TRASH, "settings/addon-remove/${addon.key}", enabled = !model.busy) {
+                                    if (editingAddon?.key == addon.key) {
+                                        editingAddon = null
+                                        addonUrl = ""
+                                        addonHttp = false
+                                    }
+                                    model.removeAddon(addon)
+                                }
+                            }
                         }
                     }
                 }
@@ -646,7 +688,7 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
                     Muted(detail.error ?: when {
                         title.iptv -> "This playlist entry is no longer available."
                         hasStreamAddon -> "Your streaming add-ons returned no playable streams for this title."
-                        else -> "Add a compatible Stremio stream add-on to play this title."
+                        else -> "Add a compatible stream add-on to play this title."
                     })
                     if (!title.iptv && !hasStreamAddon) {
                         Muted("Cinemeta supplies title information. A torrent source appears here when a stream add-on offers one.")
@@ -682,7 +724,7 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
             if (!detail.findingSources && detail.sources.isEmpty()) item("retry") {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (!title.iptv) {
-                        Action("Stremio add-ons", TvGlyph.LINK, "detail/add-ons", preferred = !hasStreamAddon) {
+                        Action("Add-ons", TvGlyph.LINK, "detail/add-ons", preferred = !hasStreamAddon) {
                             model.openSourceSetup(SettingsSection.ADDONS)
                         }
                     }

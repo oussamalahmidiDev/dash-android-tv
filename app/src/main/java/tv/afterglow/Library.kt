@@ -122,32 +122,41 @@ internal class Library(context: Context) {
         store.change("addons" to json.encodeToString(addons), "shelves" to json.encodeToString(shelves))
     }
 
+    suspend fun lastCatalogRefresh(): Long = io { store.load<Long>("last-catalog-refresh") ?: 0L }
+    suspend fun saveCatalogRefresh(timestamp: Long) = io { store.change("last-catalog-refresh" to json.encodeToString(timestamp)) }
+
     suspend fun shelves(addons: List<Addon>, previous: List<Shelf>): Pair<List<Shelf>, Int> = io {
         val old = previous.associateBy(Shelf::id)
-        val requests = addons.flatMap { addon -> addon.catalogs.filter { it.required.isEmpty() }.map { addon to it } }
+        val active = addons.filter(Addon::enabled)
+        val disabledKeys = addons.filterNot(Addon::enabled).mapTo(hashSetOf(), Addon::key)
+        val requests = active.flatMap { addon -> addon.catalogs.filter { it.required.isEmpty() }.map { addon to it } }
         val results = parallel(requests) { (addon, catalog) ->
             val result = attempt { stremio.catalog(addon, catalog) }
             (result ?: old["${addon.key}/${catalog.type}/${catalog.id}"]) to (result == null)
         }
-        results.mapNotNull { it.first } to results.count { it.second }
+        val preserved = previous.filter { shelf -> disabledKeys.any { shelf.id.startsWith("$it/") } }
+        (results.mapNotNull { it.first } + preserved) to results.count { it.second }
     }
 
     suspend fun next(addons: List<Addon>, shelf: Shelf): Shelf = io {
         val offset = shelf.nextOffset ?: return@io shelf
-        val addon = addons.firstOrNull { shelf.id.startsWith("${it.key}/") } ?: return@io shelf
+        val addon = addons.firstOrNull { it.enabled && shelf.id.startsWith("${it.key}/") } ?: return@io shelf
         val spec = addon.catalogs.firstOrNull { shelf.id == "${addon.key}/${it.type}/${it.id}" } ?: return@io shelf
         val page = stremio.catalog(addon, spec, offset)
         val combined = (shelf.titles + page.titles).distinctBy(Title::key)
         shelf.copy(titles = combined, nextOffset = page.nextOffset.takeIf { combined.size > shelf.titles.size })
     }
 
-    suspend fun searchCached(local: LocalLibrary, shelves: List<Shelf>, query: String): List<Title> = io {
-        (local.titles.asSequence() + shelves.asSequence().flatMap { it.titles.asSequence() })
+    suspend fun searchCached(local: LocalLibrary, shelves: List<Shelf>, query: String, disabledKeys: Set<String> = emptySet()): List<Title> = io {
+        val activeShelves = if (disabledKeys.isEmpty()) shelves else shelves.filterNot { shelf ->
+            disabledKeys.any { shelf.id.startsWith("$it/") }
+        }
+        (local.titles.asSequence() + activeShelves.asSequence().flatMap { it.titles.asSequence() })
             .filter { it.name.contains(query, ignoreCase = true) }.distinctBy(Title::key).take(300).toList()
     }
 
     suspend fun searchAddons(addons: List<Addon>, query: String): List<Title> = io {
-        val requests = addons.flatMap { addon ->
+        val requests = addons.filter(Addon::enabled).flatMap { addon ->
             addon.catalogs.filter { it.search && it.required.all { key -> key == "search" } }.map { addon to it }
         }
         parallel(requests) { (addon, spec) ->

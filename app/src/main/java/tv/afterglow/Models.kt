@@ -60,11 +60,12 @@ internal data class Resource(
 internal data class Addon(
     val url: String, val name: String, val allowHttp: Boolean,
     val types: List<String>, val prefixes: List<String>,
-    val resources: List<Resource>, val catalogs: List<Catalog>
+    val resources: List<Resource>, val catalogs: List<Catalog>,
+    val enabled: Boolean = true
 ) {
     val key get() = digest(url)
     fun supports(resource: String, type: String, id: String): Boolean =
-        resources.any {
+        enabled && resources.any {
             if (it.name != resource) return@any false
             val supportedTypes = it.types.ifEmpty { types }
             val supportedPrefixes = it.prefixes.ifEmpty { prefixes }
