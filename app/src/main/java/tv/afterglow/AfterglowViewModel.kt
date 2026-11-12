@@ -510,71 +510,6 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         }
     }
 
-    fun playEpisodeAuto(title: Title, episode: Episode?) {
-        if (title.kind == Kind.LIVE) {
-            open(title)
-            return
-        }
-        val key = playbackKey(title, episode)
-        val resume = getResume(title, episode)
-        val savedSource = resume?.source ?: lastChosenSources[key]
-        if (savedSource != null && (savedSource.url != null || p2p)) {
-            val targetPos = resume?.takeIf(Resume::canResume)?.position ?: 0L
-            start(title, episode, savedSource, targetPos)
-            return
-        }
-
-        val cached = library.getCachedSources(title, episode)
-        if (cached != null) {
-            val best = pickBestSource(cached, defaultQuality, p2p)
-            if (best != null) {
-                rememberSource(title, episode, best)
-                start(title, episode, best, 0L)
-                return
-            }
-        }
-
-        sourceJob?.cancel()
-        details = (details ?: Details(title, loading = false)).copy(
-            episode = episode, showSources = true, findingSources = true,
-            sources = emptyList(), error = null, sourceProgress = null
-        )
-        sourceJob = viewModelScope.launch {
-            try {
-                var autoPlayed = false
-                var completed = 0
-                library.sources(addons, local, title, episode) { batch, total ->
-                    withContext(Dispatchers.Main) {
-                        completed++
-                        val current = details ?: return@withContext
-                        val combined = current.sources + batch
-                        details = current.copy(sources = combined, sourceProgress = completed.toFloat() / total)
-                        if (!autoPlayed && details?.episode?.id == episode?.id) {
-                            val best = pickBestSource(combined, defaultQuality, p2p)
-                            if (best != null) {
-                                val qMatch = sourceQuality(best)?.equals(defaultQuality, ignoreCase = true) == true
-                                if (qMatch || completed == total) {
-                                    autoPlayed = true
-                                    selectSource(best)
-                                }
-                            }
-                        }
-                    }
-                }
-                details = details?.copy(findingSources = false)
-                if (!autoPlayed && details?.episode?.id == episode?.id) {
-                    val all = details?.sources.orEmpty()
-                    val best = pickBestSource(all, defaultQuality, p2p)
-                    if (best != null) selectSource(best)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                details = details?.copy(findingSources = false, error = failure.display("Couldn’t load streams."))
-            }
-        }
-    }
-
     fun backFromDetails() {
         sourceJob?.cancel()
         if (details?.showSources == true) details = details?.copy(showSources = false)
@@ -656,23 +591,8 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         if (savedSource != null && (savedSource.url != null || p2p)) {
             start(title, resume.episode, savedSource, targetPos, reuse = !fromBeginning)
         } else {
-            sourceJob?.cancel()
-            detailsJob?.cancel()
-            details = Details(title, episode = resume.episode, showSources = true, findingSources = true, loading = false)
-            sourceJob = viewModelScope.launch {
-                try {
-                    val sources = library.sources(addons, local, title, resume.episode)
-                    val best = pickBestSource(sources, defaultQuality, p2p)
-                    details = details?.copy(findingSources = false, sources = sources)
-                    targetResumePosition = targetPos
-                    if (best != null) selectSource(best)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    targetResumePosition = targetPos
-                    details = details?.copy(findingSources = false, error = failure.display("Couldn’t load streams."))
-                }
-            }
+            targetResumePosition = targetPos
+            pickSources(resume.episode)
         }
     }
 

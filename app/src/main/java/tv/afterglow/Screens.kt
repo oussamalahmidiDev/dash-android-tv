@@ -387,29 +387,13 @@ internal fun SettingsScreen(
                     }
                 }
                 SettingsSection.PLAYBACK -> {
-                    item("playback-quality-title") {
-                        Heading("Default playback quality", size = 23)
-                        Muted("Automatically choose this resolution when opening titles or episodes.")
-                    }
-                    item("playback-quality-actions") {
-                        val qualities = listOf("1080p" to "1080p (FHD)", "4K" to "4K (UHD)", "720p" to "720p (HD)")
-                        Row(Modifier.focusRequester(sectionEntry), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            qualities.forEach { (q, label) ->
-                                val selected = model.defaultQuality.equals(q, ignoreCase = true)
-                                Action(label, if (selected) TvGlyph.CHECK else TvGlyph.PLAY, "settings/quality/$q",
-                                    primary = selected) {
-                                    model.updateDefaultQuality(q)
-                                }
-                            }
-                        }
-                    }
                     item("playback-subtitles-title") {
                         Heading("Default subtitle language", size = 23)
                         Muted("Automatically enable subtitles matching this language on playback.")
                     }
                     item("playback-subtitles-actions") {
                         val subtitles = listOf("English", "Spanish", "French", "German", "Arabic", "Off")
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(Modifier.focusRequester(sectionEntry), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             subtitles.forEach { lang ->
                                 val selected = model.defaultSubtitleLanguage.equals(lang, ignoreCase = true)
                                 Action(lang, if (selected) TvGlyph.CHECK else TvGlyph.SUBTITLES, "settings/subtitle/$lang",
@@ -594,7 +578,7 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                                     }
                                 } else if (action != null) {
                                     SpotlightAction(action, TvGlyph.PLAY, "detail/watch", preferred = true) {
-                                        model.playEpisodeAuto(title, first.takeIf { title.kind == Kind.SERIES })
+                                        model.pickSources(first.takeIf { title.kind == Kind.SERIES })
                                     }
                                 }
                                 SpotlightFavorite(favorite, "detail/favorite") { model.toggleFavorite(title) }
@@ -602,10 +586,6 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                             if (resume != null) {
                                 SpotlightAction("Start with different source", TvGlyph.GRID, "detail/sources") {
                                     model.pickSources(resume.episode)
-                                }
-                            } else if (action != null) {
-                                SpotlightAction("Choose a source", TvGlyph.GRID, "detail/sources") {
-                                    model.pickSources(first.takeIf { title.kind == Kind.SERIES })
                                 }
                             }
                         }
@@ -651,7 +631,7 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                                     EpisodeCard(title, episode, episodeWidth,
                                         model.getResume(title, episode)?.canResume == true,
                                         entry.focusProperties { if (seasons.size > 1) up = activeSeasonFocus }) {
-                                        model.playEpisodeAuto(title, episode)
+                                        model.pickSources(episode)
                                     }
                                 }
                             }
@@ -700,7 +680,28 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
     val title = detail.title
     val sourceId = detail.episode?.id ?: title.id
     var inspectedSource by remember { mutableStateOf<Source?>(null) }
+    var selectedTab by remember(detail.episode?.id ?: detail.title.id) { mutableStateOf("All") }
     val hasStreamAddon = model.addons.any { it.supports("stream", title.kind.stremioType(), sourceId) }
+
+    val streamAddonNames = remember(model.addons, title, sourceId) {
+        model.addons
+            .filter { it.enabled && it.supports("stream", title.kind.stremioType(), sourceId) }
+            .map { it.name }
+    }
+    val sourceProviders = remember(detail.sources) {
+        detail.sources.map { it.provider }.filter { it.isNotBlank() }.distinct()
+    }
+    val addonTabs = remember(streamAddonNames, sourceProviders) {
+        (streamAddonNames + sourceProviders).distinct()
+    }
+    val showTabs = addonTabs.size > 1
+    val currentTab = if (selectedTab == "All" || selectedTab in addonTabs) selectedTab else "All"
+
+    val filteredSources = remember(detail.sources, currentTab, showTabs) {
+        if (!showTabs || currentTab == "All") detail.sources
+        else detail.sources.filter { it.provider.equals(currentTab, ignoreCase = true) }
+    }
+
     BoxWithConstraints(Modifier.fillMaxSize().background(Ink)) {
         val columns = if (maxWidth >= 900.dp) 3 else 2
         Box(Modifier.fillMaxWidth().height(290.dp)) { SpotlightBackdrop(title, Ink) }
@@ -732,8 +733,63 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
                     }
                 } else detail.error?.let { Muted(it) }
             }
-            val chunked = detail.sources.withIndex().chunked(columns)
-            items(chunked, key = { row -> row.first().value.provider + row.first().value.label + row.first().index }) { row ->
+            if (showTabs) {
+                item("source-tabs") {
+                    val tabs = listOf("All") + addonTabs
+                    LazyRow(
+                        modifier = Modifier.padding(vertical = 4.dp).focusGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(tabs, key = { it }) { tabName ->
+                            val isSelected = currentTab == tabName
+                            val count = if (tabName == "All") detail.sources.size
+                                else detail.sources.count { it.provider.equals(tabName, ignoreCase = true) }
+                            RemoteButton(
+                                id = "detail/source-tab/$tabName",
+                                radius = 18,
+                                onClick = { selectedTab = tabName }
+                            ) { focused ->
+                                val active = focused || isSelected
+                                Row(
+                                    Modifier.background(if (active) Porcelain else Slate, RoundedCornerShape(18.dp))
+                                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                ) {
+                                    Text(
+                                        tabName,
+                                        color = if (active) Ink else Porcelain,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (count > 0 || !detail.findingSources) {
+                                        Box(
+                                            Modifier.background(
+                                                if (active) Ink.copy(alpha = 0.12f) else Glacier.copy(alpha = 0.20f),
+                                                RoundedCornerShape(6.dp)
+                                            ).padding(horizontal = 5.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                "$count",
+                                                color = if (active) Ink else Glacier,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (showTabs && filteredSources.isEmpty() && detail.sources.isNotEmpty()) {
+                item("source-tab-empty") {
+                    Muted("No sources available from $currentTab.")
+                }
+            }
+            val chunked = filteredSources.withIndex().chunked(columns)
+            items(chunked, key = { row -> currentTab + "_" + row.first().value.provider + "_" + row.first().value.label + "_" + row.first().index }) { row ->
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -741,10 +797,10 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
                     for ((index, source) in row) {
                         Box(Modifier.weight(1f)) {
                             SourceGridCard(
-                                id = "detail/source/$index",
+                                id = "detail/source/$currentTab/$index",
                                 source = source,
                                 p2p = model.p2p,
-                                preferred = index == 0,
+                                preferred = index == 0 && !showTabs,
                                 onInspect = { inspectedSource = source },
                                 onClick = { model.selectSource(source) }
                             )

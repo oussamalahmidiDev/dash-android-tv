@@ -1,4 +1,21 @@
-# DASH 2.0.9 — HTTP Streaming Fix, Search History, Source Caching & Auto-Selection
+# DASH 2.0.10 — Add-on Source Tabs & Manual Source Selection
+
+DASH 2.0.10 reverts automatic source selection to ensure reliable, user-guided playback choices and adds dedicated add-on filter tabs to the source picker grid when multiple add-ons are installed.
+
+## 🗂️ Add-on Filter Tabs in Source Picker
+- When multiple streaming add-ons are installed or provide streams, DASH now adds a horizontal tabs bar (`All`, and a tab for each add-on/provider) above the source grid.
+- Each tab displays the add-on name alongside a live counter of available sources (e.g. `Torrentio (12)`).
+- Selecting any tab filters the source cards instantly, making it fast and easy to compare streams across providers.
+- When only a single add-on is present, tabs stay hidden to keep the interface minimal.
+
+## 🎯 Reverted Auto-Pick to Manual Source Selection
+- Reverted automatic source resolution when selecting movies or episodes.
+- Selecting **Watch** or clicking an episode card now directly opens the source picker grid so you can review resolutions, seed health, and providers before starting playback.
+- Automatically selects your preferred default subtitle language on playback start.
+
+---
+
+# DASH 2.0.9 — HTTP Streaming Fix, Search History, Source Caching & Subtitle Selection
 
 DASH 2.0.9 resolves continuous HTTP stream playback freezes, introduces search history with quick clearing, caches discovered sources for instant title loading, and adds default quality (1080p FHD default) and subtitle language preferences that automatically pick and play the best source and subtitles.
 

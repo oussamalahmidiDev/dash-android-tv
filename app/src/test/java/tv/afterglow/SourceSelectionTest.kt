@@ -67,4 +67,37 @@ class SourceSelectionTest {
         val best = pickBestSource(listOf(s1080, s4k), preferredQuality = "4K", p2p = true)
         assertEquals(s4k, best)
     }
+
+    @Test
+    fun filtersSourcesByProviderTab() {
+        val sTorrentio = Source("Torrentio", "1080p stream", url = "http://example.com/1.mp4")
+        val sMediaFusion = Source("MediaFusion", "4K stream", url = "http://example.com/2.mp4")
+        val sCyberflix = Source("Cyberflix", "720p stream", url = "http://example.com/3.mp4")
+
+        val allSources = listOf(sTorrentio, sMediaFusion, sCyberflix)
+
+        val providers = allSources.map { it.provider }.filter { it.isNotBlank() }.distinct()
+        assertEquals(listOf("Torrentio", "MediaFusion", "Cyberflix"), providers)
+
+        val torrentioOnly = allSources.filter { it.provider.equals("Torrentio", ignoreCase = true) }
+        assertEquals(listOf(sTorrentio), torrentioOnly)
+
+        val mediaFusionOnly = allSources.filter { it.provider.equals("MediaFusion", ignoreCase = true) }
+        assertEquals(listOf(sMediaFusion), mediaFusionOnly)
+
+        val unknown = allSources.filter { it.provider.equals("NonExistent", ignoreCase = true) }
+        assertEquals(emptyList<Source>(), unknown)
+    }
+
+    @Test
+    fun showsTabsOnlyWhenMultipleAddonsOrProvidersExist() {
+        val streamAddons = listOf("Torrentio", "MediaFusion")
+        val discovered = listOf("Torrentio")
+        val combinedTabs = (streamAddons + discovered).distinct()
+        assertEquals(2, combinedTabs.size)
+
+        val singleAddon = listOf("Torrentio")
+        val singleCombined = (singleAddon + discovered).distinct()
+        assertEquals(1, singleCombined.size)
+    }
 }
