@@ -28,7 +28,10 @@ internal data class SavedLibrary(
     val favorites: List<Title>, val progress: List<Resume>, val p2p: Boolean, val recentChannels: List<RecentChannel>,
     val recentSearches: List<String> = emptyList(),
     val defaultQuality: String = "1080p",
-    val defaultSubtitleLanguage: String = "English"
+    val defaultSubtitleLanguage: String = "English",
+    val audioPassthrough: Boolean = false,
+    val subtitleFontSize: Int = 22,
+    val subtitleBgAlpha: Float = 0.72f
 )
 
 internal class Library(context: Context) {
@@ -63,11 +66,15 @@ internal class Library(context: Context) {
         val recentSearches = store.load<List<String>>("recent-searches") ?: emptyList()
         val defaultQuality = store.load<String>("default-quality") ?: "1080p"
         val defaultSubtitleLanguage = store.load<String>("default-subtitle-lang") ?: "English"
+        val audioPassthrough = store.load<Boolean>("audio-passthrough") ?: false
+        val subtitleFontSize = store.load<Int>("subtitle-font-size") ?: 22
+        val subtitleBgAlpha = store.load<Float>("subtitle-bg-alpha") ?: 0.72f
         SavedLibrary(local, restoreAddons(), store.load("shelves") ?: emptyList(),
             store.list("favorite/").map { json.decodeFromString<Title>(it) },
             store.list("progress/").map { json.decodeFromString<Resume>(it) }.sortedByDescending(Resume::updated),
             store.load("p2p") ?: false, recents,
-            recentSearches, defaultQuality, defaultSubtitleLanguage)
+            recentSearches, defaultQuality, defaultSubtitleLanguage,
+            audioPassthrough, subtitleFontSize, subtitleBgAlpha)
     }
 
     private suspend fun restoreAddons(): List<Addon> {
@@ -200,6 +207,9 @@ internal class Library(context: Context) {
 
     suspend fun saveDefaultQuality(quality: String) = io { store.change("default-quality" to json.encodeToString(quality)) }
     suspend fun saveDefaultSubtitleLanguage(lang: String) = io { store.change("default-subtitle-lang" to json.encodeToString(lang)) }
+    suspend fun saveAudioPassthrough(enabled: Boolean) = io { store.change("audio-passthrough" to json.encodeToString(enabled)) }
+    suspend fun saveSubtitleFontSize(sizeSp: Int) = io { store.change("subtitle-font-size" to json.encodeToString(sizeSp)) }
+    suspend fun saveSubtitleBgAlpha(alpha: Float) = io { store.change("subtitle-bg-alpha" to json.encodeToString(alpha)) }
 
     private val sourcesCache = mutableMapOf<String, Pair<Long, List<Source>>>()
 

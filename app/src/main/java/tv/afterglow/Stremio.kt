@@ -1,5 +1,6 @@
 package tv.afterglow
 
+import androidx.media3.common.MimeTypes
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -162,16 +163,23 @@ internal class Stremio {
                 if (!subUrl.isHttps && !addon.allowHttp) return@mapNotNull null
                 Subtitle(subUrl.toString(), sub.str("lang"))
             }
-            val requestHeaders = item["behaviorHints"].obj()?.get("proxyHeaders").obj()?.get("request").obj()
+            val hints = item["behaviorHints"].obj()
+            val requestHeaders = hints?.get("proxyHeaders").obj()?.get("request").obj() ?: hints?.get("headers").obj()
+            val blockedHeaders = setOf("host", "content-length", "connection", "transfer-encoding")
             val headers = requestHeaders.orEmpty().mapNotNull { (name, raw) ->
                 val value = raw.value() ?: return@mapNotNull null
-                if (name.lowercase(Locale.ROOT) in setOf("user-agent", "referer", "origin", "authorization", "cookie") &&
-                    value.none { it == '\r' || it == '\n' }) name to value else null
+                val cleanName = name.trim()
+                if (cleanName.isNotEmpty() &&
+                    cleanName.lowercase(Locale.ROOT) !in blockedHeaders &&
+                    cleanName.none { it == '\r' || it == '\n' } &&
+                    value.none { it == '\r' || it == '\n' }
+                ) cleanName to value else null
             }.toMap()
             val label = item.str("name").lineSequence().map(String::trim).filter(String::isNotEmpty).joinToString(" · ")
+            val description = item.str("description").ifBlank { item.str("title") }
             Source(addon.name, label.ifBlank { if (url != null) "Direct stream" else "Torrent" },
-                url?.toString(), magnet, item.number("fileIdx"), url?.let(::guessMime), subtitles,
-                addon.allowHttp, headers, description = item.str("description").ifBlank { item.str("title") },
+                url?.toString(), magnet, item.number("fileIdx"), inferStreamMime(url, description), subtitles,
+                addon.allowHttp, headers, description = description,
                 seeds = item.number("seeders") ?: item.number("seeds"))
         }.distinctBy { Triple(it.url, it.magnet, it.fileIndex) }
     }
@@ -204,10 +212,25 @@ internal class Stremio {
                 .ifBlank { number?.let { "Episode $it" } ?: "Episode" }, item.number("season"), number,
                 item.image("thumbnail"))
         }
+        val parsedGenres = (strings("genres") + strings("genre") + str("genre").split(','))
+            .map(String::trim).filter(String::isNotBlank).distinct()
         return Title(id, kind, str("name").ifBlank { id }, image("poster"), image("background"),
             str("description"), str("releaseInfo").ifBlank { str("year") }, addon.name, episodes = episodes,
             allowHttp = addon.allowHttp,
-            genre = (strings("genres") + strings("genre") + str("genre")).firstOrNull(String::isNotBlank).orEmpty(),
-            logo = image("logo"), runtime = str("runtime"), cast = strings("cast").filter(String::isNotBlank).take(5))
+            genre = parsedGenres.firstOrNull().orEmpty(),
+            logo = image("logo"), runtime = str("runtime"), cast = strings("cast").filter(String::isNotBlank).take(5),
+            genres = parsedGenres)
     }
+}
+
+private val hlsBadgeRegex = Regex("""(?:^|[\s•|(\[/\-])(HLS|M3U8)(?:$|[\s•)\]/,\-])""")
+private val progressiveBadgeRegex = Regex("""(?:^|[\s•|(\[/\-])(MP4|MKV|WEBM|AVI)(?:$|[\s•)\]/,\-])""")
+
+/** Infers container/manifest MIME from the URL first, falling back to explicit HLS badges in addon descriptions. */
+internal fun inferStreamMime(url: HttpUrl?, description: String): String? {
+    url?.let(::guessMime)?.let { return it }
+    if (hlsBadgeRegex.containsMatchIn(description) && !progressiveBadgeRegex.containsMatchIn(description)) {
+        return MimeTypes.APPLICATION_M3U8
+    }
+    return null
 }

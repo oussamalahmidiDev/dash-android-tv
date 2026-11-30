@@ -87,6 +87,7 @@ internal fun SearchScreen(model: AfterglowViewModel) {
             delay(180)
             grid.requestScrollToItem(0)
             editing = false
+            if (draft.text.isNotBlank()) model.addRecentSearch(draft.text)
         }
     }
     BackHandler(editing && !imeVisible) { editing = false }
@@ -117,7 +118,7 @@ internal fun SearchScreen(model: AfterglowViewModel) {
                             .semantics { contentDescription = "Search your library" },
                         singleLine = true, shape = RoundedCornerShape(28.dp),
                         placeholder = { Text("Movies, series, or live channels", color = Fog) },
-                        leadingIcon = { Glyph(TvGlyph.SEARCH, Glacier, Modifier.size(23.dp)) },
+                        leadingIcon = { Glyph(TvGlyph.SEARCH, Porcelain, Modifier.size(23.dp)) },
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(onSearch = {
                             keyboard?.hide()
@@ -144,7 +145,7 @@ internal fun SearchScreen(model: AfterglowViewModel) {
                             .background(if (focused) Porcelain else Slate).padding(horizontal = 17.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(13.dp)) {
-                            Glyph(TvGlyph.SEARCH, if (focused) Ink else Glacier, Modifier.size(23.dp))
+                            Glyph(TvGlyph.SEARCH, if (focused) Ink else Porcelain, Modifier.size(23.dp))
                             Text(model.query.ifBlank { "Movies, series, or live channels" }, Modifier.weight(1f),
                                 color = if (model.query.isBlank() && !focused) Fog else tint, fontSize = 17.sp,
                                 lineHeight = 22.sp, fontWeight = FontWeight.Medium, maxLines = 1,
@@ -249,7 +250,7 @@ internal fun SearchScreen(model: AfterglowViewModel) {
                     }
                     model.searching -> item("searching") {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-                            CircularProgressIndicator(Modifier.size(18.dp), color = Glacier, strokeWidth = 2.dp)
+                            CircularProgressIndicator(Modifier.size(18.dp), color = Porcelain, strokeWidth = 2.dp)
                             Muted("Searching your sources…")
                         }
                     }
@@ -288,11 +289,17 @@ internal fun SearchScreen(model: AfterglowViewModel) {
                                 }
                                 if (kind == Kind.LIVE) {
                                     ChannelCard(title, "search/${title.key}", group.cardWidth, favorite = favorite,
-                                        modifier = focus) { model.open(title) }
+                                        modifier = focus) {
+                                        if (model.query.isNotBlank()) model.addRecentSearch(model.query)
+                                        model.open(title)
+                                    }
                                 } else {
                                     PortraitCard(title, "search/${title.key}", group.cardWidth, rank = null,
                                         preferred = false, favorite = favorite,
-                                        height = group.cardWidth * (if (editing) .76f else 1.5f), modifier = focus) { model.open(title) }
+                                        height = group.cardWidth * (if (editing) .76f else 1.5f), modifier = focus) {
+                                        if (model.query.isNotBlank()) model.addRecentSearch(model.query)
+                                        model.open(title)
+                                    }
                                 }
                             }
                         }

@@ -199,6 +199,7 @@ private fun Programme(program: Program?, fallback: String, modifier: Modifier) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SettingsScreen(
     model: AfterglowViewModel, initialSection: SettingsSection = SettingsSection.IPTV, returnToSources: (() -> Unit)? = null
@@ -207,6 +208,8 @@ internal fun SettingsScreen(
     val section = SettingsSection.entries.firstOrNull { it.label == sectionLabel } ?: SettingsSection.IPTV
     var enterSection by remember { mutableStateOf(false) }
     val sectionEntry = remember { FocusRequester() }
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
     val playlist = model.local.playlist
     var playlistUrl by remember(playlist?.url) { mutableStateOf(playlist?.url.orEmpty()) }
     var guideUrl by remember(playlist?.guide) { mutableStateOf(playlist?.guide.orEmpty()) }
@@ -236,7 +239,8 @@ internal fun SettingsScreen(
     }
 
     Box(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = Rail, end = Rail, top = if (returnToSources == null) 77.dp else 25.dp,
+        LazyColumn(Modifier.fillMaxSize(), state = listState,
+            contentPadding = PaddingValues(start = Rail, end = Rail, top = if (returnToSources == null) 77.dp else 25.dp,
             bottom = if (status == null) 56.dp else 96.dp),
             verticalArrangement = Arrangement.spacedBy(11.dp)) {
             item {
@@ -373,6 +377,11 @@ internal fun SettingsScreen(
                                     editingAddon = addon
                                     addonUrl = addon.url
                                     addonHttp = addon.allowHttp
+                                    coroutineScope.launch {
+                                        listState.animateScrollToItem(0)
+                                        withFrameNanos { }
+                                        sectionEntry.tryFocus()
+                                    }
                                 }
                                 Action("Remove", TvGlyph.TRASH, "settings/addon-remove/${addon.key}", enabled = !model.busy) {
                                     if (editingAddon?.key == addon.key) {
@@ -393,13 +402,77 @@ internal fun SettingsScreen(
                     }
                     item("playback-subtitles-actions") {
                         val subtitles = listOf("English", "Spanish", "French", "German", "Arabic", "Off")
-                        Row(Modifier.focusRequester(sectionEntry), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        FlowRow(
+                            Modifier.focusRequester(sectionEntry),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             subtitles.forEach { lang ->
                                 val selected = model.defaultSubtitleLanguage.equals(lang, ignoreCase = true)
                                 Action(lang, if (selected) TvGlyph.CHECK else TvGlyph.SUBTITLES, "settings/subtitle/$lang",
                                     primary = selected) {
                                     model.updateDefaultSubtitleLanguage(lang)
                                 }
+                            }
+                        }
+                    }
+                    item("playback-quality-title") {
+                        Spacer(Modifier.height(4.dp))
+                        Heading("Preferred quality", size = 23)
+                        Muted("Highlight streams matching this resolution in the source picker.")
+                    }
+                    item("playback-quality-actions") {
+                        val qualities = listOf("4K", "1080p", "720p")
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            qualities.forEach { q ->
+                                val selected = model.defaultQuality.equals(q, ignoreCase = true)
+                                Action(q, if (selected) TvGlyph.CHECK else TvGlyph.MOVIES, "settings/quality/$q",
+                                    primary = selected) {
+                                    model.updateDefaultQuality(q)
+                                }
+                            }
+                        }
+                    }
+                    item("playback-subtitle-style-title") {
+                        Spacer(Modifier.height(4.dp))
+                        Heading("Subtitle appearance", size = 23)
+                        Muted("Adjust text size and backdrop for external subtitles.")
+                    }
+                    item("playback-subtitle-style-actions") {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf("Small" to 18, "Medium" to 22, "Large" to 28).forEach { (label, sizeSp) ->
+                                val selected = model.subtitleFontSize == sizeSp
+                                Action("Size: $label", if (selected) TvGlyph.CHECK else TvGlyph.SUBTITLES,
+                                    "settings/sub-size/$sizeSp", primary = selected) {
+                                    model.updateSubtitleFontSize(sizeSp)
+                                }
+                            }
+                            listOf("Dark box" to 0.72f, "Soft box" to 0.40f, "No box" to 0f).forEach { (label, alpha) ->
+                                val selected = kotlin.math.abs(model.subtitleBgAlpha - alpha) < 0.05f
+                                Action(label, if (selected) TvGlyph.CHECK else TvGlyph.EYE,
+                                    "settings/sub-bg/$label", primary = selected) {
+                                    model.updateSubtitleBgAlpha(alpha)
+                                }
+                            }
+                        }
+                    }
+                    item("audio-output-title") {
+                        Spacer(Modifier.height(4.dp))
+                        Heading("Audio output", size = 23)
+                        Muted("Decode audio to PCM so your TV remote volume always works, or pass bitstreams directly to an AVR.")
+                    }
+                    item("audio-output-actions") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Action("PCM (Volume control)", if (!model.audioPassthrough) TvGlyph.CHECK else TvGlyph.AUDIO,
+                                "settings/audio-pcm", primary = !model.audioPassthrough) {
+                                model.updateAudioPassthrough(false)
+                            }
+                            Action("AVR Passthrough", if (model.audioPassthrough) TvGlyph.CHECK else TvGlyph.AUDIO_TRACKS,
+                                "settings/audio-passthrough", primary = model.audioPassthrough) {
+                                model.updateAudioPassthrough(true)
                             }
                         }
                     }
@@ -455,7 +528,7 @@ internal fun SettingsScreen(
 
 @Composable
 private fun SettingsFeedback(status: SettingsStatus, modifier: Modifier = Modifier) {
-    val tint = if (status.phase == StatusPhase.ERROR) MaterialTheme.colorScheme.error else Glacier
+    val tint = if (status.phase == StatusPhase.ERROR) MaterialTheme.colorScheme.error else Porcelain
     Row(modifier.widthIn(max = 690.dp).fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }
         .background(Slate, RoundedCornerShape(15.dp)).padding(horizontal = 15.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -511,8 +584,8 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
     val title = detail.title
     val favorite = model.favorites.any { it.key == title.key }
     val seasons = remember(title.episodes) { title.episodes.groupBy(Episode::season) }
-    val firstEpisodeFocus = remember { FocusRequester() }
-    val activeSeasonFocus = remember { FocusRequester() }
+    val seasonRowFocus = remember { FocusRequester() }
+    val episodesListFocus = remember { FocusRequester() }
     var season by rememberSaveable(title.key) { mutableStateOf<Int?>(null) }
     val activeSeason = when {
         season == -1 && null in seasons -> null
@@ -610,11 +683,13 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                         } else if (seasons.size == 1) {
                             Heading(seasonLabel(activeSeason), Modifier.padding(start = BrowseRail, top = 12.dp), size = 22)
                         } else {
-                            LazyRow(Modifier.focusGroup(), contentPadding = PaddingValues(horizontal = BrowseRail, vertical = 9.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            LazyRow(
+                                Modifier.focusRequester(seasonRowFocus).focusRestorer().focusGroup(),
+                                contentPadding = PaddingValues(horizontal = BrowseRail, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 items(seasons.keys.toList(), key = { it ?: -1 }) { number ->
-                                    val entry = if (number == activeSeason) Modifier.focusRequester(activeSeasonFocus) else Modifier
-                                    Box(entry.onRemoteDown { firstEpisodeFocus.tryFocus() }) {
+                                    Box(Modifier.onRemoteDown { episodesListFocus.tryFocus() }) {
                                         Action(seasonLabel(number), TvGlyph.SERIES, "detail/season/$number",
                                             primary = number == activeSeason) { season = number ?: -1 }
                                     }
@@ -623,14 +698,11 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                         }
                         val episodes = seasons[activeSeason].orEmpty()
                         if (episodes.isNotEmpty()) key(activeSeason) {
-                            ShelfStrip(14.dp) {
+                            ShelfStrip(14.dp, Modifier.focusRequester(episodesListFocus).focusRestorer()) {
                                 items(episodes, key = Episode::id) { episode ->
-                                    val entry = if (episode.id == episodes.first().id) {
-                                        Modifier.focusRequester(firstEpisodeFocus)
-                                    } else Modifier
                                     EpisodeCard(title, episode, episodeWidth,
-                                        model.getResume(title, episode)?.canResume == true,
-                                        entry.focusProperties { if (seasons.size > 1) up = activeSeasonFocus }) {
+                                        model.getResume(title, episode),
+                                        Modifier.focusProperties { if (seasons.size > 1) up = seasonRowFocus }) {
                                         model.pickSources(episode)
                                     }
                                 }
@@ -651,25 +723,57 @@ private fun seasonLabel(season: Int?) = when (season) {
 
 @Composable
 private fun EpisodeCard(
-    title: Title, episode: Episode, width: androidx.compose.ui.unit.Dp, resume: Boolean,
+    title: Title, episode: Episode, width: androidx.compose.ui.unit.Dp, resume: Resume?,
     modifier: Modifier = Modifier, open: () -> Unit
 ) {
-    RemoteButton("detail/episode/${episode.id}", modifier.width(width), radius = 13, onClick = open) {
+    RemoteButton("detail/episode/${episode.id}", modifier.width(width), radius = 13,
+        focusBorderColor = Porcelain.copy(alpha = 0.85f), onClick = open) {
         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9)) {
             Prism(Modifier.matchParentSize())
             Artwork(episode.thumbnail.ifBlank { title.backdrop }, title.allowHttp, Modifier.matchParentSize())
             Box(Modifier.matchParentSize().background(Brush.verticalGradient(
                 0f to Color.Transparent, .34f to Color.Transparent, 1f to Ink.copy(alpha = .97f)
             )))
-            Row(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    val label = episode.number?.let { "$it. ${episode.name}" } ?: episode.name
-                    Text(label, color = Porcelain, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (resume) Muted("Resume", size = 11, maxLines = 1)
+            Column(
+                Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        val label = episode.number?.let { "$it. ${episode.name}" } ?: episode.name
+                        Text(label, color = Porcelain, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        when {
+                            resume == null -> Unit
+                            resume.ended -> Muted("Watched", size = 11, maxLines = 1)
+                            resume.canResume -> {
+                                val total = resume.duration?.takeIf { it > 0 }
+                                val remainingMin = total?.let { ((it - resume.position).coerceAtLeast(0L)) / 60_000L }
+                                val caption = if (remainingMin != null && remainingMin > 0) "${remainingMin}m left" else "Resume"
+                                Muted(caption, size = 11, maxLines = 1)
+                            }
+                        }
+                    }
+                    Glyph(TvGlyph.PLAY, Porcelain, Modifier.size(14.dp))
                 }
-                Glyph(TvGlyph.PLAY, Porcelain, Modifier.size(14.dp))
+                if (resume != null && (resume.ended || resume.canResume)) {
+                    val fraction = when {
+                        resume.ended -> 1f
+                        resume.duration != null && resume.duration > 0 ->
+                            (resume.position.toDouble() / resume.duration).toFloat().coerceIn(0.03f, 1f)
+                        else -> 0f
+                    }
+                    if (fraction > 0f) {
+                        Box(Modifier.fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = .24f), RoundedCornerShape(2.dp))) {
+                            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight()
+                                .background(if (resume.ended) Fog else Porcelain, RoundedCornerShape(2.dp)))
+                        }
+                    }
+                }
             }
         }
     }
@@ -746,6 +850,7 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
                                 else detail.sources.count { it.provider.equals(tabName, ignoreCase = true) }
                             RemoteButton(
                                 id = "detail/source-tab/$tabName",
+                                preferred = tabName == "All",
                                 radius = 18,
                                 onClick = { selectedTab = tabName }
                             ) { focused ->
@@ -765,13 +870,13 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
                                     if (count > 0 || !detail.findingSources) {
                                         Box(
                                             Modifier.background(
-                                                if (active) Ink.copy(alpha = 0.12f) else Glacier.copy(alpha = 0.20f),
+                                                if (active) Ink.copy(alpha = 0.12f) else Porcelain.copy(alpha = 0.14f),
                                                 RoundedCornerShape(6.dp)
                                             ).padding(horizontal = 5.dp, vertical = 1.dp)
                                         ) {
                                             Text(
                                                 "$count",
-                                                color = if (active) Ink else Glacier,
+                                                color = if (active) Ink else Porcelain,
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold
                                             )
@@ -801,6 +906,7 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
                                 source = source,
                                 p2p = model.p2p,
                                 preferred = index == 0 && !showTabs,
+                                matchesQuality = sourceQuality(source)?.equals(model.defaultQuality, ignoreCase = true) == true,
                                 onInspect = { inspectedSource = source },
                                 onClick = { model.selectSource(source) }
                             )
@@ -833,7 +939,7 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
 
 @Composable
 private fun SourceGridCard(
-    id: String, source: Source, p2p: Boolean, preferred: Boolean = false,
+    id: String, source: Source, p2p: Boolean, preferred: Boolean = false, matchesQuality: Boolean = false,
     onInspect: () -> Unit, onClick: () -> Unit
 ) {
     val transport = if (source.url != null) "Direct" else if (p2p) "Torrent" else "Torrent off"
@@ -862,16 +968,31 @@ private fun SourceGridCard(
                     SourceHealthDot(source, focused)
                     Box(
                         Modifier.background(
-                            if (focused) Ink.copy(alpha = 0.12f) else Glacier.copy(alpha = 0.20f),
+                            if (focused) Ink.copy(alpha = 0.12f) else Porcelain.copy(alpha = 0.14f),
                             RoundedCornerShape(6.dp)
                         ).padding(horizontal = 6.dp, vertical = 2.dp)
                     ) {
                         Text(
                             transport,
-                            color = if (focused) Ink else Glacier,
+                            color = if (focused) Ink else Porcelain,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
+                    }
+                    if (matchesQuality) {
+                        Box(
+                            Modifier.background(
+                                if (focused) Ink.copy(alpha = 0.12f) else Porcelain.copy(alpha = 0.14f),
+                                RoundedCornerShape(6.dp)
+                            ).padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                "Preferred",
+                                color = if (focused) Ink else Porcelain,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                     Text(
                         source.provider,

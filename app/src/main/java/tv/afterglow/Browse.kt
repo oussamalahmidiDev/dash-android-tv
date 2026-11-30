@@ -10,12 +10,14 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,7 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.material3.LocalTextStyle
 
-internal val BrowseBackground = Color(0xFF1D2026)
+internal val BrowseBackground = Color(0xFF000000)
 internal val BrowseRail = 30.dp
 private val CardBorder = Color(0xFF747474).copy(alpha = .52f)
 private val VideoKinds = listOf(Kind.SERIES, Kind.MOVIE)
@@ -67,9 +69,50 @@ internal fun browseShelves(addons: List<Shelf>, local: List<Title>, disabledAddo
     return ranked + catalogs
 }
 
+internal fun extractBrowseCategories(shelves: List<Shelf>, limit: Int = 18): List<String> {
+    val counts = linkedMapOf<String, Int>()
+    val seen = hashSetOf<String>()
+    for (shelf in shelves) {
+        for (title in shelf.titles) {
+            if (!seen.add(title.key)) continue
+            for (genre in title.allGenres) {
+                counts[genre] = (counts[genre] ?: 0) + 1
+            }
+        }
+    }
+    return counts.entries
+        .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+        .take(limit)
+        .map { it.key }
+}
+
+internal fun filterTitlesByCategory(shelves: List<Shelf>, category: String): List<Title> =
+    shelves.asSequence()
+        .flatMap { it.titles.asSequence() }
+        .distinctBy(Title::key)
+        .filter { title -> title.allGenres.any { it.equals(category, ignoreCase = true) } }
+        .toList()
+
 @Composable
 internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind: Kind?) {
     val available = shelves.filter { kind == null || it.kind == kind }
+    val categories = remember(available, kind) {
+        if (kind == null) emptyList() else extractBrowseCategories(available)
+    }
+    var selectedCategory by rememberSaveable(kind) { mutableStateOf("All") }
+    val activeCategory = if (selectedCategory == "All" || selectedCategory in categories) selectedCategory else "All"
+    val categoryTitles = remember(available, activeCategory) {
+        if (activeCategory == "All") emptyList() else filterTitlesByCategory(available, activeCategory)
+    }
+    val visibleShelves = remember(available, activeCategory) {
+        if (activeCategory == "All") available
+        else available.mapNotNull { shelf ->
+            val filtered = shelf.titles.filter { title ->
+                title.allGenres.any { it.equals(activeCategory, ignoreCase = true) }
+            }
+            if (filtered.isEmpty()) null else shelf.copy(titles = filtered)
+        }
+    }
     val featured = remember(available, kind) { featuredTitles(available, kind) }
     val progress = model.continueWatching.filter { kind == null || it.title.kind == kind }
     val favorites = model.favorites.filter { it.kind in VideoKinds && (kind == null || kind == it.kind) }
@@ -129,6 +172,13 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
                                 },
                                 open = { model.open(resume.title) })
                         }
+                        if (progress.size > 6) {
+                            item("continue/see-all") {
+                                SeeAllCard("continue/see-all", landscapeWidth, landscapeWidth * .70f) {
+                                    model.openCatalog(continueCatalog(kind))
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -154,15 +204,69 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
                     }
                 }
             }
-            itemsIndexed(available, key = { _, shelf -> shelf.id }) { shelfIndex, shelf ->
+            if (kind != null && categories.isNotEmpty()) item("categories") {
+                val allCategories = listOf("All") + categories
+                BrowseShelf("Categories", "categories") {
+                    LazyRow(
+                        modifier = Modifier.focusGroup(),
+                        contentPadding = PaddingValues(start = BrowseRail, end = BrowseRail, top = 4.dp, bottom = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        itemsIndexed(allCategories, key = { _, cat -> cat }) { _, category ->
+                            val selected = activeCategory == category
+                            RemoteButton(
+                                id = "browse/category/${kind.name}/$category",
+                                preferred = featured.isEmpty() && progress.isEmpty() && favorites.isEmpty() && favoriteChannels.isEmpty() && category == "All",
+                                radius = 20,
+                                onClick = { selectedCategory = category }
+                            ) { focused ->
+                                val bg = when {
+                                    focused || selected -> Porcelain
+                                    else -> Slate
+                                }
+                                val fg = if (focused || selected) Ink else Porcelain
+                                Text(
+                                    category,
+                                    color = fg,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .background(bg, RoundedCornerShape(20.dp))
+                                        .padding(horizontal = 16.dp, vertical = 9.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (activeCategory != "All" && categoryTitles.isNotEmpty()) item("category-results") {
+                val label = "$activeCategory ${if (kind == Kind.SERIES) "TV Shows" else "Movies"}"
+                BrowseShelf(label, "category-results") {
+                    ShelfStrip(gap) {
+                        itemsIndexed(categoryTitles.take(30), key = { _, title -> title.key }) { _, title ->
+                            PortraitCard(title, "category/$activeCategory/${title.key}", portraitWidth, null, false) {
+                                model.open(title)
+                            }
+                        }
+                    }
+                }
+            }
+            itemsIndexed(visibleShelves, key = { _, shelf -> shelf.id }) { shelfIndex, shelf ->
                 val ranked = shelf.id.startsWith("ranked/")
                 BrowseShelf(shelf.name, shelf.id, onOpen = { model.openCatalog(shelf.id) }) {
                     ShelfStrip(gap) {
                         itemsIndexed(shelf.titles.take(24), key = { _, title -> title.key }) { index, title ->
                             PortraitCard(title, "${shelf.id}/${title.key}", portraitWidth,
                                 if (ranked) index + 1 else null,
-                                featured.isEmpty() && progress.isEmpty() && favorites.isEmpty() && favoriteChannels.isEmpty() && shelfIndex == 0 && index == 0
+                                featured.isEmpty() && progress.isEmpty() && favorites.isEmpty() && favoriteChannels.isEmpty() && categories.isEmpty() && shelfIndex == 0 && index == 0
                             ) { model.open(title) }
+                        }
+                        if (!ranked && activeCategory == "All" && (shelf.titles.size > 12 || shelf.nextOffset != null)) {
+                            item("${shelf.id}/see-all") {
+                                SeeAllCard("${shelf.id}/see-all", portraitWidth, portraitWidth * 1.5f) {
+                                    model.openCatalog(shelf.id)
+                                }
+                            }
                         }
                     }
                 }
@@ -198,13 +302,32 @@ internal fun BrowseShelf(
 }
 
 @Composable
-internal fun ShelfStrip(gap: Dp, content: LazyListScope.() -> Unit) {
+internal fun ShelfStrip(gap: Dp, modifier: Modifier = Modifier, content: LazyListScope.() -> Unit) {
     LazyRow(
-        modifier = Modifier.focusGroup(),
+        modifier = modifier.focusGroup(),
         contentPadding = PaddingValues(start = BrowseRail, end = BrowseRail, top = 9.dp, bottom = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(gap),
         content = content
     )
+}
+
+@Composable
+private fun SeeAllCard(id: String, width: Dp, height: Dp, onClick: () -> Unit) {
+    RemoteButton(id, Modifier.size(width, height), radius = 14, onClick = onClick) { focused ->
+        val shape = RoundedCornerShape(14.dp)
+        val tint = if (focused) Ink else Porcelain
+        Column(
+            Modifier.fillMaxSize()
+                .background(if (focused) Porcelain else Slate, shape)
+                .border(1.dp, CardBorder, shape),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Glyph(TvGlyph.NEXT, tint, Modifier.size(26.dp))
+            Spacer(Modifier.height(6.dp))
+            Text("See all", color = tint, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
 }
 
 internal data class FavoriteAction(val isFavorite: Boolean, val toggle: () -> Unit) {
@@ -255,6 +378,7 @@ private fun ContinueCard(
         BackHandler(onBack = onCancel)
         val memory = remember { FocusMemory() }
         val confirmRequester = remember { FocusRequester() }
+        var hadConfirmFocus by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) {
             confirmRequester.tryFocus()
         }
@@ -262,7 +386,12 @@ private fun ContinueCard(
             Column(
                 Modifier.size(width, height).background(Slate, RoundedCornerShape(14.dp))
                     .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
-                    .padding(horizontal = 14.dp, vertical = 12.dp).focusGroup(),
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    .onFocusChanged { state ->
+                        if (state.hasFocus) hadConfirmFocus = true
+                        else if (hadConfirmFocus) onCancel()
+                    }
+                    .focusGroup(),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
@@ -325,10 +454,11 @@ private fun ArtworkCard(
     content: @Composable BoxScope.() -> Unit
 ) {
     RemoteButton("artwork/$id", modifier.size(width, height).favoriteState(favorite), preferred, radius = 14,
+        focusBorderColor = Porcelain.copy(alpha = 0.85f),
         onLongClick = onLongClick, onLongClickLabel = onLongClickLabel, onClick = open) { focused ->
         val shape = RoundedCornerShape(14.dp)
         Box(Modifier.fillMaxSize().border(1.dp, CardBorder, shape)) {
-            Prism(Modifier.fillMaxSize(), if (title.kind == Kind.SERIES) Color(0xFFABBCFC) else Glacier)
+            Prism(Modifier.fillMaxSize(), Fog.copy(alpha = 0.65f))
             Artwork(artwork, title.allowHttp,
                 if (title.kind == Kind.LIVE) Modifier.align(Alignment.TopCenter).padding(8.dp).fillMaxSize(.63f)
                 else Modifier.fillMaxSize(),
@@ -381,15 +511,65 @@ private fun Modifier.favoriteState(favorite: FavoriteAction?): Modifier =
 
 @Composable
 internal fun ContinueScreen(progress: List<Resume>, model: AfterglowViewModel) {
-    LazyColumn(Modifier.fillMaxSize().background(BrowseBackground),
-        contentPadding = PaddingValues(start = BrowseRail, top = 25.dp, end = BrowseRail, bottom = 56.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { IconAction(TvGlyph.BACK, "Back", "continue/back", preferred = true) { model.openCatalog(null) } }
-        item { Heading("Continue Watching", size = 30) }
-        itemsIndexed(progress, key = { _, resume -> resume.key }) { _, resume ->
-            val title = resume.title
-            ListItem("continue/list/${resume.key}", title.name, resumeCaption(resume),
-                title.poster, title.allowHttp) { model.open(title) }
+    var removal by remember { mutableStateOf<String?>(null) }
+    var returnFocus by remember { mutableStateOf<String?>(null) }
+    BoxWithConstraints(Modifier.fillMaxSize().background(BrowseBackground)) {
+        val gap = 20.dp
+        val gridWidth = (maxWidth - BrowseRail * 2).coerceAtLeast(1.dp)
+        val columns = ((gridWidth + gap) / (230.dp + gap)).toInt().coerceAtLeast(2)
+        val cardWidth = (gridWidth - gap * (columns - 1)) / columns
+        val rows = remember(progress, columns) { progress.withIndex().chunked(columns) }
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = BrowseRail, top = 28.dp, end = BrowseRail, bottom = 56.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp)
+        ) {
+            item("continue/header") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    IconAction(TvGlyph.BACK, "Back", "continue/back", preferred = progress.isEmpty()) {
+                        model.openCatalog(null)
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Heading("Continue Watching", size = 34)
+                        Muted("Pick up where you left off · Hold Select to remove", size = 13)
+                    }
+                }
+            }
+            items(rows, key = { row -> row.first().value.key }) { row ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(gap)
+                ) {
+                    for ((index, resume) in row) {
+                        val titleKey = resume.title.key
+                        ContinueCard(
+                            resume = resume,
+                            width = cardWidth,
+                            preferred = index == 0,
+                            confirming = removal == titleKey,
+                            restoreFocus = returnFocus == titleKey,
+                            onFocusRestored = { returnFocus = null },
+                            onRequestRemove = { removal = titleKey },
+                            onCancel = { removal = null; returnFocus = titleKey },
+                            onRemove = {
+                                returnFocus = (progress.getOrNull(index + 1) ?: progress.getOrNull(index - 1))?.title?.key
+                                removal = null
+                                model.removeFromContinueWatching(resume.title)
+                            },
+                            open = { model.open(resume.title) }
+                        )
+                    }
+                    val remainder = columns - row.size
+                    if (remainder > 0) {
+                        repeat(remainder) {
+                            Spacer(Modifier.width(cardWidth))
+                        }
+                    }
+                }
+            }
         }
     }
 }

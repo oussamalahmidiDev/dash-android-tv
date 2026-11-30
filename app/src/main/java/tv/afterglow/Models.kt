@@ -33,9 +33,11 @@ internal data class Title(
     val year: String = "", val provider: String = "", val group: String = "",
     val episodes: List<Episode> = emptyList(), val allowHttp: Boolean = false, val iptv: Boolean = false,
     val genre: String = "", val logo: String = "", val runtime: String = "",
-    val cast: List<String> = emptyList()
+    val cast: List<String> = emptyList(),
+    val genres: List<String> = emptyList()
 ) {
     val key get() = "${if (iptv) "playlist/" else ""}${kind.name}:$id"
+    val allGenres get() = genres.ifEmpty { listOfNotNull(genre.takeIf(String::isNotBlank)) }
 }
 
 @Serializable

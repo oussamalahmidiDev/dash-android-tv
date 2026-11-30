@@ -12,6 +12,8 @@ import android.view.LayoutInflater
 import android.view.WindowManager
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -59,6 +61,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -68,6 +71,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
@@ -76,6 +80,10 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioOffloadSupport
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
@@ -99,43 +107,101 @@ private data class Prepared(val item: MediaItem, val factory: DataSource.Factory
     val torrent get() = engine != null
 }
 
+internal const val DefaultPlayerUserAgent = "AndroidXMedia3/1.9.2"
+
+internal fun effectiveStreamUserAgent(headers: Map<String, String>): String =
+    headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+        ?.takeIf { it.isNotBlank() }
+        ?: DefaultPlayerUserAgent
+
 private val directFileExtensions = setOf(
     "m3u8", "mpd", "ism", "isml", "mp4", "m4v", "mkv", "webm", "mov", "ts", "m2ts", "avi"
 )
 
+internal fun sniffStreamMimeType(finalUrlPath: String, contentType: String?, bodyPrefix: String?): String? {
+    val ext = finalUrlPath.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    when (ext) {
+        "m3u8" -> return MimeTypes.APPLICATION_M3U8
+        "mpd" -> return MimeTypes.APPLICATION_MPD
+    }
+    val cleanType = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+    when (cleanType) {
+        "application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl" ->
+            return MimeTypes.APPLICATION_M3U8
+        MimeTypes.APPLICATION_MPD -> return MimeTypes.APPLICATION_MPD
+    }
+    val prefix = bodyPrefix?.trimStart()?.lowercase(Locale.ROOT).orEmpty()
+    return when {
+        prefix.startsWith("#extm3u") -> MimeTypes.APPLICATION_M3U8
+        prefix.startsWith("<mpd") || (prefix.startsWith("<?xml") && prefix.contains("<mpd")) -> MimeTypes.APPLICATION_MPD
+        else -> null
+    }
+}
+
 private fun direct(context: Context, source: Source): Prepared {
     val url = Network.checked(checkNotNull(source.url), source.allowHttp)
+    val userAgent = effectiveStreamUserAgent(source.headers)
     val client = Network.client(source.allowHttp).newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(40, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .addInterceptor { chain ->
-            val request = chain.request()
-            val builder = request.newBuilder()
-            if (request.header("User-Agent") == null) {
-                builder.header("User-Agent", "Mozilla/5.0 (Linux; Android TV; DASH)")
-            }
+            val builder = chain.request().newBuilder()
             source.headers.forEach { (name, value) ->
                 builder.header(name, value)
             }
             chain.proceed(builder.build())
         }.build()
     val extension = url.encodedPath.substringAfterLast('.').lowercase(Locale.ROOT)
-    val type = source.mime ?: if (extension in directFileExtensions) null else attempt {
-        val call = client.newCall(Request.Builder().head().url(url).build())
-        call.timeout().timeout(2000, TimeUnit.MILLISECONDS)
-        call.execute().use { response ->
-            val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
-            if (!response.isSuccessful) null else when (contentType) {
-                "application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl" -> MimeTypes.APPLICATION_M3U8
-                MimeTypes.APPLICATION_MPD -> MimeTypes.APPLICATION_MPD
-                else -> null
+    val rawUrlLower = url.toString().lowercase(Locale.ROOT)
+    var playbackUrl = url
+    var type = source.mime ?: when {
+        rawUrlLower.contains(".m3u8") -> MimeTypes.APPLICATION_M3U8
+        rawUrlLower.contains(".mpd") -> MimeTypes.APPLICATION_MPD
+        else -> null
+    }
+    if (type == null && extension !in directFileExtensions) {
+        var returnedHtml = false
+        type = attempt {
+            // Skip HEAD (addon proxies often hang on HEAD) and use one Range GET to detect HLS/MPD and resolve redirects.
+            val call = client.newCall(
+                Request.Builder().get().url(url)
+                    .header("User-Agent", userAgent)
+                    .header("Range", "bytes=0-1023")
+                    .build()
+            )
+            call.timeout().timeout(15_000L, TimeUnit.MILLISECONDS)
+            call.execute().use { response ->
+                if (!response.isSuccessful && response.code != 206) return@use null
+                val finalUrl = response.request.url
+                if (finalUrl != url && (finalUrl.isHttps || source.allowHttp)) {
+                    playbackUrl = finalUrl
+                }
+                val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+                val prefix = response.body?.source()?.let { bodySource ->
+                    bodySource.request(1024)
+                    val count = minOf(1024L, bodySource.buffer.size)
+                    bodySource.buffer.clone().readString(count, Charsets.UTF_8)
+                }
+                val detected = sniffStreamMimeType(finalUrl.encodedPath, contentType, prefix)
+                if (detected == null && contentType == "text/html") {
+                    val trimmed = prefix?.trimStart()?.lowercase(Locale.ROOT).orEmpty()
+                    if (trimmed.startsWith("<!doctype") || trimmed.startsWith("<html")) {
+                        returnedHtml = true
+                    }
+                }
+                detected
             }
         }
+        if (returnedHtml) {
+            throw FeedError("This web source returned a webpage instead of a playable stream.")
+        }
     }
-    val item = MediaItem.Builder().setUri(url.toString()).setMimeType(type)
+    val item = MediaItem.Builder().setUri(playbackUrl.toString()).setMimeType(type)
         .setSubtitleConfigurations(subtitleConfigurations(source)).build()
     val okHttp = OkHttpDataSource.Factory(client)
-        .setUserAgent("Mozilla/5.0 (Linux; Android TV; DASH)")
+        .setUserAgent(userAgent)
     val factory = DefaultDataSource.Factory(context, okHttp)
     return Prepared(item, factory)
 }
@@ -274,7 +340,8 @@ internal fun PlaybackScreen(
                     loadingSources = model.loadingPlayerSources,
                     p2p = model.p2p,
                     loadSources = { model.loadSourcesForPlayer(request.title, request.episode) },
-                    onSwitchSource = model::switchPlayerSource,
+                    onSwitchSource = { selected -> model.switchPlayerSource(selected, null) },
+                    onSwitchSourceAt = model::switchPlayerSource,
                     model = model,
                     exit = stop, onStarted = onStarted, record = { position, duration, ended ->
                         if (request.title.kind != Kind.LIVE) {
@@ -349,6 +416,7 @@ private fun Video(
     minimize: () -> Unit, expand: () -> Unit,
     sources: List<Source>, loadingSources: Boolean, p2p: Boolean,
     loadSources: () -> Unit, onSwitchSource: (Source) -> Unit,
+    onSwitchSourceAt: (Source, Long) -> Unit = { s, _ -> onSwitchSource(s) },
     model: AfterglowViewModel,
     exit: () -> Unit, onStarted: () -> Unit,
     record: (Long, Long, Boolean) -> Unit, retry: () -> Unit
@@ -358,8 +426,17 @@ private fun Video(
     val latestRecord by rememberUpdatedState(record)
     val latestStarted by rememberUpdatedState(onStarted)
     val live = request.title.kind == Kind.LIVE
+    val nextEpisode = remember(request.title, request.episode) {
+        val current = request.episode ?: return@remember null
+        val episodes = request.title.episodes
+        val idx = episodes.indexOfFirst { it.id == current.id }
+        if (idx >= 0) episodes.getOrNull(idx + 1) else null
+    }
+    val hasMultipleLiveChannels = remember(live, model.local) {
+        live && model.local.titles.count { it.kind == Kind.LIVE } > 1
+    }
     val player = remember(prepared) {
-        makePlayer(context, prepared, initialPosition.takeUnless { live } ?: C.TIME_UNSET)
+        makePlayer(context, prepared, initialPosition.takeUnless { live } ?: C.TIME_UNSET, model.audioPassthrough)
     }
     var videoSize by remember(player) { mutableStateOf(VideoSize.UNKNOWN) }
     val quality = when {
@@ -390,6 +467,7 @@ private fun Video(
     var ended by remember { mutableStateOf(false) }
     var hasPlayed by remember { mutableStateOf(false) }
     val hiddenFocus = remember { FocusRequester() }
+    val closeFocus = remember { FocusRequester() }
     val timelineFocus = remember { FocusRequester() }
     val playButtonFocus = remember { FocusRequester() }
     var timelineFocused by remember { mutableStateOf(false) }
@@ -406,9 +484,10 @@ private fun Video(
         (bufferedDuration.toFloat() / target).coerceIn(0f, 1f)
     }
     val overlayMemory = remember { FocusMemory() }
+    val sourceFocus = remember { FocusRequester() }
     val audioFocus = remember { FocusRequester() }
     val subtitleFocus = remember { FocusRequester() }
-    var returningToTrack by remember { mutableStateOf<Int?>(null) }
+    var returningToControl by remember { mutableStateOf<FocusRequester?>(null) }
 
     // Screen-saver suppression while playing video
     val activityContext = context as? Activity ?: (context as? ContextWrapper)?.baseContext as? Activity
@@ -446,27 +525,34 @@ private fun Video(
     val selectedEmbeddedTrack = embeddedSubtitleOptions.firstOrNull { it.selected }
 
     val coroutineScope = rememberCoroutineScope()
+    var subtitleDownloadJob by remember { mutableStateOf<Job?>(null) }
 
     fun selectExternalSubtitle(sub: Subtitle) {
         selectedSubtitleUrl = sub.url
+        subtitleDownloadJob?.cancel()
         val selection = player.trackSelectionParameters.buildUpon()
         selection.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         player.trackSelectionParameters = selection.build()
 
-        coroutineScope.launch(Dispatchers.IO) {
+        subtitleDownloadJob = coroutineScope.launch(Dispatchers.IO) {
             try {
                 val req = Request.Builder().url(sub.url).header("User-Agent", "Mozilla/5.0").build()
-                Network.client(true).newCall(req).execute().use { resp ->
+                val allowHttp = activeSource.allowHttp || sub.url.startsWith("https://", ignoreCase = true)
+                Network.client(allowHttp).newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val text = resp.body?.string().orEmpty()
                         if (text.isNotBlank()) {
                             val parsed = parseSubtitles(text)
                             withContext(Dispatchers.Main) {
-                                activeCues = parsed
+                                if (selectedSubtitleUrl == sub.url) {
+                                    activeCues = parsed
+                                }
                             }
                         }
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 Log.e("AfterglowSubtitles", "Failed to download subtitle: ${e.message}")
             }
@@ -475,6 +561,7 @@ private fun Video(
     }
 
     fun selectEmbeddedSubtitle(option: TrackOption) {
+        subtitleDownloadJob?.cancel()
         selectedSubtitleUrl = null
         activeCues = emptyList()
         val selection = player.trackSelectionParameters.buildUpon()
@@ -486,6 +573,7 @@ private fun Video(
     }
 
     fun disableSubtitles() {
+        subtitleDownloadJob?.cancel()
         selectedSubtitleUrl = null
         activeCues = emptyList()
         val selection = player.trackSelectionParameters.buildUpon()
@@ -601,8 +689,22 @@ private fun Video(
 
     fun closeTrackPicker() {
         val type = trackType ?: return
-        returningToTrack = type
+        returningToControl = if (type == C.TRACK_TYPE_AUDIO) audioFocus else subtitleFocus
         trackType = null
+        showControls()
+    }
+
+    fun closeSubtitlePicker() {
+        if (!showSubtitlePicker) return
+        returningToControl = subtitleFocus
+        showSubtitlePicker = false
+        showControls()
+    }
+
+    fun closeSourcePicker() {
+        if (!showSourcePicker) return
+        returningToControl = sourceFocus
+        showSourcePicker = false
         showControls()
     }
 
@@ -743,20 +845,19 @@ private fun Video(
     LaunchedEffect(minimized, visible) {
         if (!minimized && !visible) {
             withFrameNanos { }
-            hiddenFocus.requestFocus()
+            hiddenFocus.tryFocus()
         }
     }
-    LaunchedEffect(returningToTrack) {
-        val type = returningToTrack ?: return@LaunchedEffect
+    LaunchedEffect(returningToControl) {
+        val requester = returningToControl ?: return@LaunchedEffect
         withFrameNanos { }
-        val requester = if (type == C.TRACK_TYPE_AUDIO) audioFocus else subtitleFocus
-        if (error == null && tracks.groups.any { it.type == type }) requester.requestFocus()
-        returningToTrack = null
+        if (error == null && visible) requester.tryFocus()
+        returningToControl = null
     }
     BackHandler(!minimized) {
         when {
-            showSubtitlePicker -> showSubtitlePicker = false
-            showSourcePicker -> showSourcePicker = false
+            showSubtitlePicker -> closeSubtitlePicker()
+            showSourcePicker -> closeSourcePicker()
             trackType != null -> closeTrackPicker()
             error == null -> minimize()
             else -> exit()
@@ -766,13 +867,22 @@ private fun Video(
     Box(Modifier.fillMaxSize().onPreviewKeyEvent { key ->
         val code = key.nativeKeyEvent.keyCode
         if (minimized || key.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+        val noPickerOpen = trackType == null && !showSourcePicker && !showSubtitlePicker
         when (code) {
             AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, AndroidKeyEvent.KEYCODE_HEADSETHOOK -> { toggle(); true }
             AndroidKeyEvent.KEYCODE_MEDIA_PLAY -> { player.play(); showControls(); true }
             AndroidKeyEvent.KEYCODE_MEDIA_PAUSE -> { player.pause(); showControls(); true }
             AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { if (!live) player.seekForward(); showControls(); true }
             AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> { rewind(); true }
-            AndroidKeyEvent.KEYCODE_DPAD_CENTER, AndroidKeyEvent.KEYCODE_ENTER -> {
+            AndroidKeyEvent.KEYCODE_CHANNEL_UP, AndroidKeyEvent.KEYCODE_PAGE_UP -> {
+                if (live && noPickerOpen) model.switchLiveChannel(1) else false
+            }
+            AndroidKeyEvent.KEYCODE_CHANNEL_DOWN, AndroidKeyEvent.KEYCODE_PAGE_DOWN -> {
+                if (live && noPickerOpen) model.switchLiveChannel(-1) else false
+            }
+            AndroidKeyEvent.KEYCODE_DPAD_CENTER,
+            AndroidKeyEvent.KEYCODE_ENTER,
+            AndroidKeyEvent.KEYCODE_NUMPAD_ENTER -> {
                 if (!visible) { toggle(); true } else { activity++; false }
             }
             AndroidKeyEvent.KEYCODE_DPAD_LEFT, AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
@@ -780,8 +890,8 @@ private fun Video(
                 if (wasHidden && canRewindLive && error == null && code == AndroidKeyEvent.KEYCODE_DPAD_LEFT) {
                     rewind()
                     true
-                } else if (canSeek && error == null && trackType == null && (wasHidden || timelineFocused || focusTimeline)) {
-                    val step = if (key.nativeKeyEvent.repeatCount >= 4) 60_000L else 10_000L
+                } else if (canSeek && error == null && noPickerOpen && (wasHidden || timelineFocused || focusTimeline)) {
+                    val step = if (key.nativeKeyEvent.repeatCount >= 4) 30_000L else 10_000L
                     if (wasHidden) focusTimeline = true
                     previewSeek(if (code == AndroidKeyEvent.KEYCODE_DPAD_LEFT) -step else step)
                     true
@@ -790,21 +900,7 @@ private fun Video(
                     wasHidden
                 }
             }
-            AndroidKeyEvent.KEYCODE_DPAD_UP -> {
-                if (visible && trackType == null && !showSourcePicker && !showSubtitlePicker && error == null) {
-                    if (timelineFocused) {
-                        visible = false
-                        timelineFocused = false
-                        focusTimeline = false
-                        hiddenFocus.requestFocus()
-                        return@onPreviewKeyEvent true
-                    }
-                }
-                val wasHidden = !visible
-                showControls()
-                wasHidden
-            }
-            AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+            AndroidKeyEvent.KEYCODE_DPAD_UP, AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
                 val wasHidden = !visible
                 showControls()
                 wasHidden
@@ -826,17 +922,7 @@ private fun Video(
         val currentMs = position
         val activeSubtitleText = remember(currentMs, subtitleDelayMs, activeCues, minimized) {
             if (activeCues.isEmpty() || minimized) null
-            else {
-                val target = currentMs - subtitleDelayMs
-                val index = activeCues.binarySearch { cue ->
-                    when {
-                        target < cue.startMs -> 1
-                        target > cue.endMs -> -1
-                        else -> 0
-                    }
-                }
-                if (index >= 0) activeCues[index].text else null
-            }
+            else activeSubtitleText(activeCues, currentMs - subtitleDelayMs)
         }
 
         if (activeSubtitleText != null && !minimized) {
@@ -848,9 +934,9 @@ private fun Video(
                 Text(
                     text = activeSubtitleText,
                     color = Color.White,
-                    fontSize = 22.sp,
+                    fontSize = model.subtitleFontSize.sp,
                     fontWeight = FontWeight.SemiBold,
-                    lineHeight = 28.sp,
+                    lineHeight = (model.subtitleFontSize + 6).sp,
                     textAlign = TextAlign.Center,
                     style = MaterialTheme.typography.bodyLarge.copy(
                         shadow = androidx.compose.ui.graphics.Shadow(
@@ -860,7 +946,7 @@ private fun Video(
                         )
                     ),
                     modifier = Modifier
-                        .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = model.subtitleBgAlpha), RoundedCornerShape(8.dp))
                         .padding(horizontal = 14.dp, vertical = 6.dp)
                 )
             }
@@ -868,35 +954,75 @@ private fun Video(
 
         if (minimized) {
             MiniPlayerControls(playbackTitle(request), error != null, expand, exit)
-            if (stage == Player.STATE_BUFFERING && error == null) Loading(Modifier.align(Alignment.Center), bufferingProgress)
+            if (stage == Player.STATE_BUFFERING && error == null) Loading(Modifier.align(Alignment.Center))
             return@Box
         }
         if (!visible) Box(Modifier.size(1.dp).focusRequester(hiddenFocus).focusable())
         val activeError = error
         if (visible || activeError != null) {
             FocusScope(overlayMemory, if (activeError == null) "video-controls" else "video-error") {
+                Box(
+                    Modifier.align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .fillMaxHeight(0.46f)
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color.Transparent,
+                                0.35f to Color.Black.copy(alpha = 0.50f),
+                                0.72f to Color.Black.copy(alpha = 0.85f),
+                                1f to Color.Black.copy(alpha = 0.96f)
+                            )
+                        )
+                )
                 Box(Modifier.align(Alignment.TopStart).padding(start = Rail, top = 27.dp)) {
                     IconAction(TvGlyph.CLOSE,
                         if (live) "Stop channel" else "Close player", "video/close",
-                        modifier = Modifier.onPreviewKeyEvent { key ->
-                            if (key.type == KeyEventType.KeyDown && key.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_UP) {
-                                visible = false
-                                hiddenFocus.requestFocus()
-                                true
-                            } else false
-                        },
+                        modifier = Modifier
+                            .focusRequester(closeFocus)
+                            .focusProperties {
+                                if (activeError == null) {
+                                    down = if (canSeek) timelineFocus else playButtonFocus
+                                }
+                            }
+                            .onPreviewKeyEvent { key ->
+                                if (key.type == KeyEventType.KeyDown &&
+                                    key.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_UP &&
+                                    activeError == null
+                                ) {
+                                    visible = false
+                                    timelineFocused = false
+                                    focusTimeline = false
+                                    true
+                                } else false
+                            },
                         onClick = exit)
                 }
                 Column(
-                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(
-                        Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .94f)))
-                    ).padding(start = Rail, end = Rail, top = 50.dp, bottom = 27.dp),
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .padding(start = Rail, end = Rail, top = 24.dp, bottom = 27.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Heading(playbackTitle(request), Modifier.weight(1f, fill = false), size = 28)
-                        if (quality != null) Muted(quality, Modifier.background(Slate, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 9.dp, vertical = 4.dp), size = 13)
+                    val subtitleParts = buildList {
+                        request.title.year.takeIf(String::isNotBlank)?.let(::add)
+                        quality?.takeIf(String::isNotBlank)?.let(::add)
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (live) {
+                            val onNow = remember(request.title, position / 30_000L) { model.currentLiveProgram(request.title) }
+                            if (onNow != null) {
+                                Muted("On now · ${onNow.title}", size = 13, maxLines = 1)
+                            }
+                        } else if (subtitleParts.isNotEmpty()) {
+                            Text(
+                                subtitleParts.joinToString(" · "),
+                                color = Porcelain.copy(alpha = 0.72f),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Heading(playbackTitle(request), size = 28)
                     }
                     if (activeError != null) {
                         Muted(playerError(activeError, prepared.torrent))
@@ -919,17 +1045,13 @@ private fun Video(
                             val timeline = if (canSeek) Modifier
                                 .focusRequester(timelineFocus)
                                 .onFocusChanged { timelineFocused = it.isFocused }
-                                .focusProperties { down = playButtonFocus }
+                                .focusProperties {
+                                    up = closeFocus
+                                    down = playButtonFocus
+                                }
                                 .onPreviewKeyEvent { key ->
                                     if (key.type == KeyEventType.KeyDown) {
                                         when (key.nativeKeyEvent.keyCode) {
-                                            AndroidKeyEvent.KEYCODE_DPAD_UP -> {
-                                                visible = false
-                                                timelineFocused = false
-                                                focusTimeline = false
-                                                hiddenFocus.requestFocus()
-                                                true
-                                            }
                                             AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
                                                 val step = if (key.nativeKeyEvent.repeatCount >= 4) 30_000L else 10_000L
                                                 previewSeek(-step)
@@ -940,11 +1062,17 @@ private fun Video(
                                                 previewSeek(step)
                                                 true
                                             }
-                                            AndroidKeyEvent.KEYCODE_DPAD_CENTER, AndroidKeyEvent.KEYCODE_ENTER -> {
-                                                seekPreview?.let { target ->
+                                            AndroidKeyEvent.KEYCODE_DPAD_CENTER,
+                                            AndroidKeyEvent.KEYCODE_ENTER,
+                                            AndroidKeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                                                val target = seekPreview
+                                                if (target != null) {
                                                     player.seekTo(target)
                                                     position = target
                                                     seekPreview = null
+                                                    showControls()
+                                                } else {
+                                                    toggle()
                                                 }
                                                 true
                                             }
@@ -973,42 +1101,73 @@ private fun Video(
                         val shouldPause = playRequested && !ended
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
                             val stacked = maxWidth < 450.dp
-                            val playbackAlignment = when {
-                                stacked -> Alignment.TopCenter
-                                maxWidth < 740.dp -> Alignment.CenterStart
-                                else -> Alignment.Center
-                            }
                             Spacer(Modifier.height(if (stacked) 104.dp else 54.dp))
                             Row(
-                                Modifier.align(playbackAlignment),
+                                Modifier.align(if (stacked) Alignment.TopStart else Alignment.CenterStart),
                                 horizontalArrangement = Arrangement.spacedBy(13.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (!live || canRewindLive) {
-                                    IconAction(TvGlyph.REWIND, if (live) "Back 30 seconds" else "Back 10 seconds",
-                                        "video/seek-back", onClick = ::rewind)
-                                }
                                 IconAction(if (shouldPause) TvGlyph.PAUSE else TvGlyph.PLAY,
                                     if (shouldPause) "Pause" else "Play", "video/play",
                                     Modifier
                                         .focusRequester(playButtonFocus)
-                                        .focusProperties { if (canSeek) up = timelineFocus },
+                                        .focusProperties { up = if (canSeek) timelineFocus else closeFocus },
                                     preferred = true,
                                     primary = true, onClick = ::toggle)
-                                if (!live) {
-                                    IconAction(TvGlyph.FORWARD, "Ahead 30 seconds", "video/seek-forward") {
-                                        player.seekForward()
-                                        showControls()
+                                if (ended && !live && nextEpisode != null) {
+                                    Action("Next episode", TvGlyph.SKIP_NEXT, "video/next-episode-ended", primary = true) {
+                                        model.openEpisodeSources(request.title, nextEpisode)
                                     }
-                                } else if (isBehindLive) {
-                                    IconAction(TvGlyph.FORWARD, "Ahead to Live", "video/seek-live", onClick = ::seekToLive)
                                 }
                             }
-                            Row(Modifier.align(if (stacked) Alignment.BottomCenter else Alignment.CenterEnd),
+                            Row(Modifier.align(if (stacked) Alignment.BottomEnd else Alignment.CenterEnd),
                                 horizontalArrangement = Arrangement.spacedBy(if (maxWidth < 275.dp) 4.dp else 10.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
+                                if (hasMultipleLiveChannels) {
+                                    IconAction(TvGlyph.BACK, "Previous channel", "video/channel-prev") {
+                                        model.switchLiveChannel(-1)
+                                    }
+                                    IconAction(TvGlyph.NEXT, "Next channel", "video/channel-next") {
+                                        model.switchLiveChannel(1)
+                                    }
+                                }
+                                if (!live && nextEpisode != null) {
+                                    RemoteButton(
+                                        id = "video/next-episode",
+                                        modifier = Modifier
+                                            .widthIn(min = 44.dp)
+                                            .height(44.dp)
+                                            .semantics { contentDescription = "Next episode: ${nextEpisode.name}" },
+                                        radius = 22,
+                                        onClick = { model.openEpisodeSources(request.title, nextEpisode) }
+                                    ) { focused ->
+                                        val tint = if (focused) Ink else Porcelain
+                                        Row(
+                                            Modifier
+                                                .height(44.dp)
+                                                .widthIn(min = 44.dp)
+                                                .animateContentSize(tween(150))
+                                                .background(if (focused) Porcelain else Slate)
+                                                .padding(horizontal = if (focused) 15.dp else 10.5.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center
+                                        ) {
+                                            Glyph(TvGlyph.SKIP_NEXT, tint, Modifier.size(23.dp))
+                                            if (focused) {
+                                                Spacer(Modifier.width(7.dp))
+                                                Text(
+                                                    "Next episode",
+                                                    color = tint,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                                 if (!live) {
-                                    IconAction(TvGlyph.GRID, "Change source", "video/change-source", onClick = {
+                                    IconAction(TvGlyph.GRID, "Change source", "video/change-source", Modifier.focusRequester(sourceFocus), onClick = {
                                         trackType = null
                                         showSubtitlePicker = false
                                         showSourcePicker = true
@@ -1037,11 +1196,11 @@ private fun Video(
             }
         }
         if (stage == Player.STATE_BUFFERING && activeError == null && trackType == null && !showSourcePicker && !showSubtitlePicker) {
-            Loading(Modifier.align(Alignment.Center), bufferingProgress, showSpinner = true)
+            Loading(Modifier.align(Alignment.Center), showSpinner = true)
         }
         if (showSubtitlePicker) {
             Box(Modifier.align(Alignment.BottomEnd).padding(end = Rail, bottom = 111.dp)) {
-                Popup(alignment = Alignment.BottomEnd, onDismissRequest = { showSubtitlePicker = false },
+                Popup(alignment = Alignment.BottomEnd, onDismissRequest = ::closeSubtitlePicker,
                     properties = PopupProperties(focusable = true)) {
                     FocusScope(overlayMemory, "subtitles") {
                         SubtitleFloatingPicker(
@@ -1062,7 +1221,7 @@ private fun Video(
                             onAdjustDelay = { delta ->
                                 adjustSubtitleDelay(delta)
                             },
-                            close = { showSubtitlePicker = false }
+                            close = ::closeSubtitlePicker
                         )
                     }
                 }
@@ -1080,21 +1239,22 @@ private fun Video(
         }
         if (showSourcePicker) {
             Box(Modifier.align(Alignment.BottomEnd).padding(end = Rail, bottom = 111.dp)) {
-                Popup(alignment = Alignment.BottomEnd, onDismissRequest = { showSourcePicker = false },
+                Popup(alignment = Alignment.BottomEnd, onDismissRequest = ::closeSourcePicker,
                     properties = PopupProperties(focusable = true)) {
                     FocusScope(overlayMemory, "source-picker") {
                         SourceFloatingPicker(
                             sources = sources,
                             currentSource = activeSource,
+                            preferredQuality = model.defaultQuality,
                             loading = loadingSources,
                             p2p = p2p,
                             onSelect = { selectedSource ->
-                                showSourcePicker = false
+                                closeSourcePicker()
                                 if (selectedSource != activeSource) {
-                                    onSwitchSource(selectedSource)
+                                    onSwitchSourceAt(selectedSource, position)
                                 }
                             },
-                            close = { showSourcePicker = false }
+                            close = ::closeSourcePicker
                         )
                     }
                 }
@@ -1104,13 +1264,13 @@ private fun Video(
 }
 
 @Composable
-private fun Loading(modifier: Modifier = Modifier, progress: Float? = null, showSpinner: Boolean = false) {
-    Column(modifier.background(Color.Black.copy(alpha = .65f), RoundedCornerShape(12.dp))
-        .padding(horizontal = 13.dp, vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(7.dp)) {
-        if (progress != null || showSpinner) LoadingIndicator(progress, Modifier.size(26.dp))
-        Muted("Loading…", size = 13)
+private fun Loading(
+    modifier: Modifier = Modifier,
+    progress: Float? = null,
+    showSpinner: Boolean = false
+) {
+    if (progress != null || showSpinner) {
+        LoadingIndicator(null, modifier.size(34.dp))
     }
 }
 
@@ -1184,8 +1344,8 @@ private fun SubtitleFloatingPicker(
     }
 
     Column(
-        Modifier.width(340.dp).background(Color(0xF214171C), shape)
-            .border(1.dp, Color.White.copy(alpha = 0.18f), shape).padding(12.dp),
+        Modifier.width(340.dp).background(Color(0xF2101114), shape)
+            .border(1.dp, Color.White.copy(alpha = 0.16f), shape).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
@@ -1262,12 +1422,12 @@ private fun SubtitleFloatingPicker(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Language: ", color = Fog, fontSize = 11.sp, modifier = Modifier.padding(end = 4.dp))
-            Row(
-                Modifier.fillMaxWidth(),
+            LazyRow(
+                Modifier.fillMaxWidth().focusGroup(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                allLanguages.forEachIndexed { index, lang ->
+                itemsIndexed(allLanguages, key = { _, lang -> lang }) { index, lang ->
                     val isSelected = selectedLanguage == lang
                     val mod = if (index == 0) {
                         Modifier.focusRequester(langRequester).focusProperties {
@@ -1316,12 +1476,12 @@ private fun SubtitleFloatingPicker(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Source: ", color = Fog, fontSize = 11.sp, modifier = Modifier.padding(end = 4.dp))
-            Row(
-                Modifier.fillMaxWidth(),
+            LazyRow(
+                Modifier.fillMaxWidth().focusGroup(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                allSources.forEachIndexed { index, src ->
+                itemsIndexed(allSources, key = { _, src -> src }) { index, src ->
                     val isSelected = selectedSource == src
                     val mod = if (index == 0) {
                         Modifier.focusRequester(srcRequester).focusProperties {
@@ -1376,9 +1536,21 @@ private fun SubtitleFloatingPicker(
             }
         }
 
+        val initialSelectedIndex = when {
+            isOffSelected -> 0
+            selectedUrl == null -> {
+                val embeddedIdx = filteredEmbedded.indexOfFirst { it.selected }
+                if (embeddedIdx >= 0) 1 + embeddedIdx else 0
+            }
+            else -> {
+                val externalIdx = filteredExternal.indexOfFirst { it.url == selectedUrl }
+                if (externalIdx >= 0) 1 + filteredEmbedded.size + externalIdx else 0
+            }
+        }
+
         LazyColumn(
-            Modifier.heightIn(max = 220.dp),
-            state = rememberLazyListState(),
+            Modifier.heightIn(max = 220.dp).focusRequester(listRequester).focusGroup(),
+            state = rememberLazyListState(initialSelectedIndex),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             item(key = "sub-item-off") {
@@ -1386,7 +1558,6 @@ private fun SubtitleFloatingPicker(
                     id = "sub-option-off",
                     modifier = Modifier
                         .fillMaxWidth()
-                        .focusRequester(listRequester)
                         .focusProperties { up = srcRequester }
                         .semantics {
                             role = Role.RadioButton
@@ -1565,7 +1736,65 @@ private fun qualityScore(qualityStr: String?): Int {
     }
 }
 
-private fun makePlayer(context: Context, media: Prepared, position: Long): ExoPlayer {
+internal fun shouldAllowAudioPassthrough(
+    isRawOrUnknown: Boolean,
+    delegateSupportsCompressed: Boolean,
+    delegateSupportsPcm: Boolean,
+    hasMediaCodecDecoder: Boolean
+): Boolean {
+    if (isRawOrUnknown) return delegateSupportsCompressed
+    if (!delegateSupportsCompressed) return false
+    return !(delegateSupportsPcm && hasMediaCodecDecoder)
+}
+
+/**
+ * Prefers MediaCodec PCM decoding over compressed HDMI passthrough whenever the device can decode
+ * the stream locally so system volume and player attenuation remain responsive across all titles.
+ */
+private class PcmPreferredAudioSink(
+    private val context: Context,
+    private val delegate: AudioSink
+) : AudioSink by delegate {
+    private fun allowCompressedSink(format: Format): Boolean {
+        val mime = format.sampleMimeType
+        val isRawOrUnknown = mime == null || mime == MimeTypes.AUDIO_RAW
+        val delegateSupports = delegate.supportsFormat(format)
+        if (isRawOrUnknown || !delegateSupports) return delegateSupports
+
+        val channels = if (format.channelCount != Format.NO_VALUE) format.channelCount else 2
+        val sampleRate = if (format.sampleRate != Format.NO_VALUE) format.sampleRate else 48_000
+        val pcmSupported = delegate.supportsFormat(Util.getPcmFormat(C.ENCODING_PCM_16BIT, channels, sampleRate))
+        val hasDecoder = if (!pcmSupported) false else try {
+            MediaCodecUtil.getDecoderInfosSoftMatch(MediaCodecSelector.DEFAULT, format, false, false)
+                .any { info ->
+                    try { info.isFormatSupported(context, format) } catch (_: Exception) { false }
+                }
+        } catch (_: Exception) {
+            false
+        }
+        return shouldAllowAudioPassthrough(
+            isRawOrUnknown = false,
+            delegateSupportsCompressed = true,
+            delegateSupportsPcm = pcmSupported,
+            hasMediaCodecDecoder = hasDecoder
+        )
+    }
+
+    override fun supportsFormat(format: Format): Boolean =
+        getFormatSupport(format) != AudioSink.SINK_FORMAT_UNSUPPORTED
+
+    override fun getFormatSupport(format: Format): Int {
+        if (!allowCompressedSink(format)) return AudioSink.SINK_FORMAT_UNSUPPORTED
+        return delegate.getFormatSupport(format)
+    }
+
+    override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport {
+        if (!allowCompressedSink(format)) return AudioOffloadSupport.DEFAULT_UNSUPPORTED
+        return delegate.getFormatOffloadSupport(format)
+    }
+}
+
+private fun makePlayer(context: Context, media: Prepared, position: Long, audioPassthrough: Boolean = false): ExoPlayer {
     val loadControl = DefaultLoadControl.Builder()
         .setBufferDurationsMs(
             /* minBufferMs = */ 15_000,
@@ -1587,8 +1816,21 @@ private fun makePlayer(context: Context, media: Prepared, position: Long): ExoPl
             .build()
     }
 
-    val renderersFactory = DefaultRenderersFactory(context)
-        .setEnableDecoderFallback(true)
+    val renderersFactory = if (audioPassthrough) {
+        DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+    } else {
+        object : DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink? {
+                val delegate = super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)
+                    ?: return null
+                return PcmPreferredAudioSink(context, delegate)
+            }
+        }.setEnableDecoderFallback(true)
+    }
 
     val player = ExoPlayer.Builder(context, renderersFactory)
         .setTrackSelector(trackSelector)
@@ -1614,6 +1856,37 @@ private data class TrackOption(
     val language: String = "", val source: String = "Embedded"
 )
 
+private fun formatAudioTrackLabel(format: Format, index: Int): String {
+    val base = format.label?.takeIf(String::isNotBlank)
+        ?: format.language?.takeUnless { it.isBlank() || it == "und" }?.let(::normalizeLanguage)
+        ?: "Track ${index + 1}"
+    val channels = when (format.channelCount) {
+        1 -> "Mono"
+        2 -> "Stereo"
+        6 -> "5.1"
+        8 -> "7.1"
+        in 3..16 -> "${format.channelCount}ch"
+        else -> null
+    }
+    val codec = when (format.sampleMimeType) {
+        MimeTypes.AUDIO_AAC -> "AAC"
+        MimeTypes.AUDIO_AC3 -> "AC3"
+        MimeTypes.AUDIO_E_AC3 -> "E-AC3"
+        MimeTypes.AUDIO_E_AC3_JOC -> "Atmos"
+        MimeTypes.AUDIO_DTS -> "DTS"
+        MimeTypes.AUDIO_DTS_HD, MimeTypes.AUDIO_DTS_EXPRESS -> "DTS-HD"
+        MimeTypes.AUDIO_TRUEHD -> "TrueHD"
+        MimeTypes.AUDIO_OPUS -> "Opus"
+        MimeTypes.AUDIO_FLAC -> "FLAC"
+        MimeTypes.AUDIO_MPEG -> "MP3"
+        MimeTypes.AUDIO_VORBIS -> "Vorbis"
+        MimeTypes.AUDIO_RAW -> "PCM"
+        else -> null
+    }
+    val details = listOfNotNull(channels, codec).joinToString(" ")
+    return if (details.isBlank() || base.contains(details, ignoreCase = true)) base else "$base · $details"
+}
+
 @Composable
 private fun TrackPicker(player: Player, tracks: Tracks, type: Int, close: () -> Unit) {
     val subtitle = type == C.TRACK_TYPE_TEXT
@@ -1622,9 +1895,13 @@ private fun TrackPicker(player: Player, tracks: Tracks, type: Int, close: () -> 
         (0 until group.length).filter { group.isTrackSupported(it) }.map { group to it }
     }.mapIndexed { index, (group, track) ->
         val format = group.getTrackFormat(track)
-        val label = format.label?.takeIf(String::isNotBlank)
-            ?: format.language?.takeUnless { it.isBlank() || it == "und" }?.let { Locale.forLanguageTag(it).displayLanguage }
-            ?: "Track ${index + 1}"
+        val label = if (subtitle) {
+            format.label?.takeIf(String::isNotBlank)
+                ?: format.language?.takeUnless { it.isBlank() || it == "und" }?.let { Locale.forLanguageTag(it).displayLanguage }
+                ?: "Track ${index + 1}"
+        } else {
+            formatAudioTrackLabel(format, index)
+        }
         val override = TrackSelectionOverride(group.mediaTrackGroup, listOf(track))
         val selected = if (subtitle) group.isTrackSelected(track)
             else parameters.overrides[group.mediaTrackGroup]?.trackIndices?.contains(track) == true
@@ -1633,8 +1910,8 @@ private fun TrackPicker(player: Player, tracks: Tracks, type: Int, close: () -> 
     val options = listOf(TrackOption(if (subtitle) "Off" else "Automatic", choices.none(TrackOption::selected))) + choices
     val selectedIndex = options.indexOfFirst(TrackOption::selected).coerceAtLeast(0)
     val shape = RoundedCornerShape(15.dp)
-    Column(Modifier.width(244.dp).background(Color(0xF22B2B2B), shape)
-        .border(1.dp, Color.White.copy(alpha = .18f), shape).padding(11.dp)) {
+    Column(Modifier.width(244.dp).background(Color(0xF2101114), shape)
+        .border(1.dp, Color.White.copy(alpha = .16f), shape).padding(11.dp)) {
         Row(Modifier.fillMaxWidth().padding(start = 7.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Heading(if (subtitle) "Subtitles" else "Audio", size = 16)
@@ -1679,17 +1956,18 @@ private fun TrackPicker(player: Player, tracks: Tracks, type: Int, close: () -> 
 
 @Composable
 private fun SourceFloatingPicker(
-    sources: List<Source>, currentSource: Source, loading: Boolean, p2p: Boolean,
+    sources: List<Source>, currentSource: Source, preferredQuality: String, loading: Boolean, p2p: Boolean,
     onSelect: (Source) -> Unit, close: () -> Unit
 ) {
     var inspectedSource by remember { mutableStateOf<Source?>(null) }
     val shape = RoundedCornerShape(15.dp)
-    val selectedIndex = sources.indexOfFirst {
-        it.provider == currentSource.provider && it.label == currentSource.label
-    }.coerceAtLeast(0)
+    val selectedIndex = sources.indexOfFirst { it == currentSource }
+        .takeIf { it >= 0 }
+        ?: sources.indexOfFirst { it.provider == currentSource.provider && it.label == currentSource.label }
+            .coerceAtLeast(0)
     Column(
-        Modifier.width(280.dp).background(Color(0xF22B2B2B), shape)
-            .border(1.dp, Color.White.copy(alpha = .18f), shape).padding(11.dp),
+        Modifier.width(280.dp).background(Color(0xF2101114), shape)
+            .border(1.dp, Color.White.copy(alpha = .16f), shape).padding(11.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
@@ -1718,7 +1996,7 @@ private fun SourceFloatingPicker(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 itemsIndexed(sources, key = { index, s -> s.provider + s.label + index }) { index, s ->
-                    val isSelected = s.provider == currentSource.provider && s.label == currentSource.label
+                    val isSelected = s == currentSource
                     val transport = if (s.url != null) "Direct" else if (p2p) "Torrent" else "Torrent off"
                     RemoteButton(
                         id = "floating-sources/$index",
@@ -1751,7 +2029,11 @@ private fun SourceFloatingPicker(
                                     s.label, color = tint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis
                                 )
-                                val desc = listOf(s.provider, transport, s.description.trim()).filter(String::isNotBlank).joinToString(" · ")
+                                val preferredTag = "Preferred".takeIf {
+                                    sourceQuality(s)?.equals(preferredQuality, ignoreCase = true) == true
+                                }
+                                val desc = listOfNotNull(s.provider, transport, preferredTag, s.description.trim().takeIf(String::isNotBlank))
+                                    .joinToString(" · ")
                                 Text(desc, color = mutedTint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
@@ -1763,14 +2045,29 @@ private fun SourceFloatingPicker(
     inspectedSource?.let { SourceDetails(it) { inspectedSource = null } }
 }
 
-private fun playerError(error: PlaybackException, torrent: Boolean): String = when (error.errorCode) {
-    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
-        "This TV doesn’t support the stream’s video or audio format."
-    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "The server refused this stream. Try again or choose another source."
-    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
-    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "The stream couldn’t connect. Check the network and try again."
-    else -> if (torrent) "This source stopped sending video. Try again or choose another source."
-        else "The stream stopped. Retry or choose another source."
+private fun playerError(error: PlaybackException, torrent: Boolean): String {
+    val cause = generateSequence<Throwable>(error) { it.cause }.firstOrNull {
+        it is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
+    } as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
+    return when (error.errorCode) {
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
+            "This TV doesn’t support the stream’s video or audio format."
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
+            "This stream format couldn’t be read. Try another source."
+        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> {
+            val code = cause?.responseCode
+            if (code != null) "The server refused this stream (HTTP $code). Try another source."
+            else "The server refused this stream. Try again or choose another source."
+        }
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ->
+            "The stream couldn’t connect. Check the network and try again."
+        else -> if (torrent) "This source stopped sending video. Try again or choose another source."
+            else "The stream stopped (${error.errorCodeName}). Retry or choose another source."
+    }
 }
 
 private fun time(millis: Long): String {
@@ -1797,6 +2094,16 @@ private fun parseTimestamp(hours: String?, minutes: String, seconds: String, mil
     val rawMs = millis.toLongOrNull() ?: 0L
     val ms = if (millis.length == 2) rawMs * 10L else rawMs
     return h * 3600000L + m * 60000L + s * 1000L + ms
+}
+
+internal fun activeSubtitleText(cues: List<SubtitleCue>, targetMs: Long): String? {
+    if (cues.isEmpty()) return null
+    val active = cues.asSequence()
+        .filter { targetMs in it.startMs..it.endMs }
+        .map(SubtitleCue::text)
+        .distinct()
+        .toList()
+    return if (active.isEmpty()) null else active.joinToString("\n")
 }
 
 internal fun parseSubtitles(content: String): List<SubtitleCue> {
@@ -1833,7 +2140,7 @@ internal fun parseSubtitles(content: String): List<SubtitleCue> {
             i++
         }
     }
-    return cues
+    return cues.sortedBy(SubtitleCue::startMs)
 }
 
 internal fun normalizeLanguage(code: String): String {

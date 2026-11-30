@@ -39,6 +39,7 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     private val library = Library(application)
     private val progressWrites = Mutex()
     private val recentWrites = Mutex()
+    private val favoriteWrites = Mutex()
     private var detailsJob: Job? = null
     private var sourceJob: Job? = null
     private var searchJob: Job? = null
@@ -73,6 +74,9 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     var recentSearches by mutableStateOf<List<String>>(emptyList()); private set
     var defaultQuality by mutableStateOf("1080p"); private set
     var defaultSubtitleLanguage by mutableStateOf("English"); private set
+    var audioPassthrough by mutableStateOf(false); private set
+    var subtitleFontSize by mutableStateOf(22); private set
+    var subtitleBgAlpha by mutableStateOf(0.72f); private set
 
     init {
         viewModelScope.launch {
@@ -89,6 +93,9 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
                 recentSearches = saved.recentSearches
                 defaultQuality = saved.defaultQuality
                 defaultSubtitleLanguage = saved.defaultSubtitleLanguage
+                audioPassthrough = saved.audioPassthrough
+                subtitleFontSize = saved.subtitleFontSize
+                subtitleBgAlpha = saved.subtitleBgAlpha
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -385,12 +392,10 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
                 val disabledKeys = addons.filterNot(Addon::enabled).mapTo(hashSetOf(), Addon::key)
                 val cached = library.searchCached(local, shelves, term, disabledKeys)
                 results = cached
-                if (cached.isNotEmpty()) addRecentSearch(term)
                 if (addons.any { addon -> addon.enabled && addon.catalogs.any(Catalog::search) }) {
                     delay(200)
                     val found = library.searchAddons(addons, term)
                     results = (cached + found).distinctBy(Title::key)
-                    if (results.isNotEmpty()) addRecentSearch(term)
                 }
             } finally {
                 if (isActive) searching = false
@@ -425,6 +430,21 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     fun updateDefaultSubtitleLanguage(lang: String) {
         defaultSubtitleLanguage = lang
         viewModelScope.launch { attempt { library.saveDefaultSubtitleLanguage(lang) } }
+    }
+
+    fun updateAudioPassthrough(enabled: Boolean) {
+        audioPassthrough = enabled
+        viewModelScope.launch { attempt { library.saveAudioPassthrough(enabled) } }
+    }
+
+    fun updateSubtitleFontSize(sizeSp: Int) {
+        subtitleFontSize = sizeSp
+        viewModelScope.launch { attempt { library.saveSubtitleFontSize(sizeSp) } }
+    }
+
+    fun updateSubtitleBgAlpha(alpha: Float) {
+        subtitleBgAlpha = alpha
+        viewModelScope.launch { attempt { library.saveSubtitleBgAlpha(alpha) } }
     }
 
     val continueWatching by derivedStateOf {
@@ -629,10 +649,46 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
 
     fun expandPlayer() { playerMinimized = false }
 
-    fun switchPlayerSource(source: Source) {
+    fun switchPlayerSource(source: Source, currentPosition: Long? = null) {
         val current = playback ?: return
+        val resumePos = currentPosition?.takeIf { it > 0L } ?: current.resume
         rememberSource(current.title, current.episode, source)
-        playback = current.copy(source = source)
+        playback = current.copy(source = source, resume = resumePos)
+    }
+
+    fun openEpisodeSources(title: Title, episode: Episode) {
+        exitPlayback()
+        val baseTitle = details?.title?.takeIf { it.key == title.key } ?: title
+        details = Details(baseTitle, loading = false)
+        pickSources(episode)
+    }
+
+    fun switchLiveChannel(delta: Int): Boolean {
+        val current = playback ?: return false
+        if (current.title.kind != Kind.LIVE) return false
+        val channels = local.titles.filter { it.kind == Kind.LIVE }
+        val filtered = when (liveGroup) {
+            null -> channels
+            "\u0000favorites" -> {
+                val favKeys = favorites.asSequence().filter { it.kind == Kind.LIVE }.mapTo(hashSetOf(), Title::key)
+                channels.filter { it.key in favKeys }
+            }
+            else -> channels.filter { it.group == liveGroup }
+        }.ifEmpty { channels }
+        if (filtered.size <= 1) return false
+        val idx = filtered.indexOfFirst { it.key == current.title.key }
+        val nextIdx = if (idx < 0) 0 else (idx + delta + filtered.size) % filtered.size
+        val next = filtered[nextIdx]
+        if (next.key == current.title.key) return false
+        open(next)
+        return true
+    }
+
+    fun currentLiveProgram(title: Title, now: Long = System.currentTimeMillis()): Program? {
+        if (title.kind != Kind.LIVE) return null
+        val entry = local.entryIndex[title.id.removePrefix("iptv:")] ?: return null
+        val guide = local.schedule[entry.channelId].orEmpty()
+        return guide.lastOrNull { it.start <= now && it.end > now }
     }
 
     suspend fun getSubtitles(title: Title, episode: Episode?): List<Subtitle> {
@@ -651,11 +707,22 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     }
 
     fun toggleFavorite(title: Title, onSaved: (Boolean) -> Unit = {}) {
-        val added = favorites.none { it.key == title.key }
-        change("Couldn’t update favorites.") {
-            library.favorite(title, added)
-            favorites = if (added) favorites + title else favorites.filterNot { it.key == title.key }
-            onSaved(added)
+        if (!ready) return
+        val previous = favorites
+        val added = previous.none { it.key == title.key }
+        favorites = if (added) previous + title else previous.filterNot { it.key == title.key }
+        onSaved(added)
+        viewModelScope.launch {
+            favoriteWrites.withLock {
+                try {
+                    library.favorite(title, added)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    favorites = previous
+                    notice = failure.display("Couldn’t update favorites.")
+                }
+            }
         }
     }
 

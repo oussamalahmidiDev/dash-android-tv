@@ -51,7 +51,7 @@ internal fun WelcomeSetup(model: AfterglowViewModel) {
         val sources: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Column(
-                    Modifier.fillMaxWidth().background(Color(0xFF1E2229), RoundedCornerShape(20.dp)).padding(20.dp),
+                    Modifier.fillMaxWidth().background(Color(0xFF121316), RoundedCornerShape(20.dp)).padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
                     Heading("Your sources", size = 22)
@@ -110,7 +110,7 @@ private fun SetupSource(
                 Text(name, color = tint, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Text(description, color = hint, fontSize = 13.sp, lineHeight = 18.sp)
             }
-            Text(status, color = if (status == "Selected" && !focused) Glacier else hint,
+            Text(status, color = if (status == "Selected" && !focused) Porcelain else hint,
                 fontSize = 12.sp, fontWeight = FontWeight.Medium)
             Glyph(if (status == "Optional") TvGlyph.ADD else TvGlyph.CHECK, tint, Modifier.size(17.dp))
         }

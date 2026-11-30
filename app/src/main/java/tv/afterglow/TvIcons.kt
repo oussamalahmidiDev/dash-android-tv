@@ -34,6 +34,7 @@ internal enum class TvGlyph(val data: String, val filled: Boolean = false, val n
     SETTINGS("M10 3H14L14.5 6 17 7.5 20 6.5 22 10 19.5 12 19.5 14 22 16 20 19.5 17 18.5 14.5 20 14 22H10L9.5 20 7 18.5 4 19.5 2 16 4.5 14V12L2 10 4 6.5 7 7.5 9.5 6ZM15 12.5A3 3 0 1 1 9 12.5A3 3 0 1 1 15 12.5Z"),
     BACK("M19 12H5M11 6 5 12 11 18"),
     NEXT("M9 5 16 12 9 19"),
+    SKIP_NEXT("M5.5 5.5 14.5 12 5.5 18.5ZM16.5 5.5H19V18.5H16.5Z", filled = true),
     PLAY("M7 4.5 20 12 7 19.5Z", filled = true),
     PAUSE("M6 5H10V19H6ZM14 5H18V19H14Z", filled = true),
     REWIND("M8 3 4 7 8 11M4 7H13A7 7 0 1 1 7.5 18.3", numeral = "10"),

@@ -75,9 +75,9 @@ import coil.memory.MemoryCache
 import coil.request.CachePolicy
 import coil.request.ImageRequest
 
-internal val Ink = Color(0xFF14171C)
-internal val Slate = Color(0xFF292D35)
-internal val Fog = Color(0xFFB6BFCB)
+internal val Ink = Color(0xFF000000)
+internal val Slate = Color(0xFF1A1C20)
+internal val Fog = Color(0xFFA8B0BC)
 internal val Porcelain = Color(0xFFF6F7FA)
 internal val Glacier = Color(0xFFB9EBFF)
 internal val Rail = 44.dp
@@ -120,35 +120,18 @@ class MainActivity : ComponentActivity() {
         insets.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         insets.hide(WindowInsetsCompat.Type.systemBars())
         lifecycle.addObserver(LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) model.exitPlayback()
+            if (event == Lifecycle.Event.ON_STOP && model.playback?.source?.url == null) {
+                model.exitPlayback()
+            }
         })
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
-                background = Ink, surface = Slate, onSurface = Porcelain, primary = Glacier,
+                background = Ink, surface = Slate, onSurface = Porcelain, primary = Porcelain,
                 onBackground = Porcelain, onPrimary = Ink, onSurfaceVariant = Fog, outline = Fog
             ), typography = InterTypography) {
                 ProvideTextStyle(InterTypography.bodyLarge.copy(letterSpacing = 0.sp)) { TvApp(model) }
             }
         }
-    }
-
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        when (keyCode) {
-            KeyEvent.KEYCODE_VOLUME_UP -> {
-                audioManager?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
-                return true
-            }
-            KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                audioManager?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
-                return true
-            }
-            KeyEvent.KEYCODE_VOLUME_MUTE -> {
-                audioManager?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
-                return true
-            }
-        }
-        return super.onKeyDown(keyCode, event)
     }
 }
 
@@ -158,9 +141,15 @@ internal class FocusMemory {
     fun set(scope: String, id: String) { focused[scope] = id }
 }
 
-internal data class FocusArea(
-    val memory: FocusMemory, val scope: String, val target: String?, val entry: FocusRequester?
-)
+internal class FocusArea(
+    val memory: FocusMemory,
+    val scope: String,
+    initialTarget: String?,
+    val entry: FocusRequester?
+) {
+    var target by mutableStateOf(initialTarget)
+    var settled by mutableStateOf(false)
+}
 internal val LocalFocusArea = compositionLocalOf<FocusArea?> { null }
 
 @Composable
@@ -168,8 +157,15 @@ internal fun FocusScope(
     memory: FocusMemory, scope: String, entry: FocusRequester? = null, content: @Composable () -> Unit
 ) {
     key(scope) {
-        val initial = remember { memory.get(scope) }
-        CompositionLocalProvider(LocalFocusArea provides FocusArea(memory, scope, initial, entry), content = content)
+        val area = remember(memory, scope, entry) { FocusArea(memory, scope, memory.get(scope), entry) }
+        LaunchedEffect(area) {
+            if (!area.settled && area.target != null) {
+                withFrameNanos { }
+                withFrameNanos { }
+                if (!area.settled) area.target = null
+            }
+        }
+        CompositionLocalProvider(LocalFocusArea provides area, content = content)
     }
 }
 
@@ -177,21 +173,24 @@ internal fun FocusScope(
 internal fun RemoteButton(
     id: String, modifier: Modifier = Modifier, preferred: Boolean = false,
     enabled: Boolean = true, filled: Boolean = false, radius: Int = 16,
+    focusBorderColor: Color = Ink,
     onLongClick: (() -> Unit)? = null, onLongClickLabel: String? = null,
     onClick: () -> Unit, content: @Composable (Boolean) -> Unit
 ) {
     val area = LocalFocusArea.current
     val ownRequester = remember { FocusRequester() }
-    val requester = area?.entry?.takeIf { preferred } ?: ownRequester
+    val isEntryTarget = area != null && (area.target == id || (area.target == null && preferred))
+    val requester = area?.entry?.takeIf { isEntryTarget } ?: ownRequester
     var focused by remember { mutableStateOf(false) }
     var keyPressStartedHere by remember { mutableStateOf(false) }
     val lift by animateFloatAsState(if (focused) 1f else 0f, tween(155), label = "remote focus")
     val shape = RoundedCornerShape(radius.dp)
-    LaunchedEffect(area?.scope, id, enabled) {
-        if (enabled && area != null && (area.target == id || (area.target == null && preferred))) {
+    val shouldAutoFocus = enabled && area != null && !area.settled && isEntryTarget
+    LaunchedEffect(area, id, shouldAutoFocus) {
+        if (shouldAutoFocus) {
             if (!requester.tryFocus()) {
                 withFrameNanos { }
-                requester.tryFocus()
+                if (!area.settled) requester.tryFocus()
             }
         }
     }
@@ -201,7 +200,10 @@ internal fun RemoteButton(
             .onFocusChanged {
                 focused = it.isFocused
                 if (!focused) keyPressStartedHere = false
-                if (focused) area?.memory?.set(area.scope, id)
+                if (focused && area != null) {
+                    area.settled = true
+                    area.memory.set(area.scope, id)
+                }
             }
             .onPreviewKeyEvent { event ->
                 val code = event.nativeKeyEvent.keyCode
@@ -241,7 +243,7 @@ internal fun RemoteButton(
             }
             .clip(shape)
             .background(if (filled) Porcelain else if (focused) Slate else Color.Transparent)
-            .border(if (focused) 2.dp else 0.dp, if (focused) Glacier else Color.Transparent, shape)
+            .border(if (focused) 2.dp else 0.dp, if (focused) focusBorderColor else Color.Transparent, shape)
             .combinedClickable(remember { MutableInteractionSource() }, indication = null, enabled = enabled,
                 role = Role.Button, onLongClick = onLongClick, onLongClickLabel = onLongClickLabel, onClick = onClick),
         contentAlignment = Alignment.CenterStart
@@ -269,13 +271,21 @@ internal fun Action(
 @Composable
 internal fun LoadingIndicator(progress: Float?, modifier: Modifier = Modifier) {
     if (progress == null) {
-        CircularProgressIndicator(modifier, color = Glacier, strokeWidth = 2.dp)
+        CircularProgressIndicator(
+            modifier,
+            color = Color.White,
+            trackColor = Color.White.copy(alpha = 0.20f),
+            strokeWidth = 2.5.dp
+        )
     } else {
         val fraction = progress.coerceIn(0f, 1f)
-        Canvas(modifier.semantics { progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f) }) {
-            drawCircle(Slate)
-            drawArc(Glacier, -90f, fraction * 360f, useCenter = true)
-        }
+        CircularProgressIndicator(
+            progress = { fraction },
+            modifier = modifier.semantics { progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f) },
+            color = Color.White,
+            trackColor = Color.White.copy(alpha = 0.20f),
+            strokeWidth = 2.5.dp
+        )
     }
 }
 
@@ -307,24 +317,28 @@ internal fun Artwork(url: String, allowHttp: Boolean, modifier: Modifier = Modif
 
 private object ArtworkLoaders {
     private val loaders = mutableMapOf<Boolean, ImageLoader>()
+    private var sharedDiskCache: DiskCache? = null
+    private var sharedMemoryCache: MemoryCache? = null
 
-    fun get(context: Context, http: Boolean) = loaders.getOrPut(http) {
-        val app = context.applicationContext
-        ImageLoader.Builder(app)
-            .okHttpClient { Network.client(http) }
-            .diskCache {
-                DiskCache.Builder()
-                    .directory(app.cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(64L * 1024 * 1024)
-                    .build()
-            }
-            .memoryCache {
-                MemoryCache.Builder(app)
-                    .maxSizePercent(0.20)
-                    .build()
-            }
-            .crossfade(true)
-            .build()
+    private fun diskCache(app: Context): DiskCache = sharedDiskCache ?: DiskCache.Builder()
+        .directory(app.cacheDir.resolve("image_cache"))
+        .maxSizeBytes(64L * 1024 * 1024)
+        .build().also { sharedDiskCache = it }
+
+    private fun memoryCache(app: Context): MemoryCache = sharedMemoryCache ?: MemoryCache.Builder(app)
+        .maxSizePercent(0.20)
+        .build().also { sharedMemoryCache = it }
+
+    fun get(context: Context, http: Boolean): ImageLoader = synchronized(this) {
+        loaders.getOrPut(http) {
+            val app = context.applicationContext
+            ImageLoader.Builder(app)
+                .okHttpClient { Network.client(http) }
+                .diskCache { diskCache(app) }
+                .memoryCache { memoryCache(app) }
+                .crossfade(true)
+                .build()
+        }
     }
 }
 
@@ -334,7 +348,7 @@ internal fun Prism(modifier: Modifier = Modifier, accent: Color = Glacier) {
     Canvas(modifier) {
         val w = size.width
         val h = size.height
-        drawRect(Brush.linearGradient(listOf(Ink, Slate, Color(0xFF23364A)),
+        drawRect(Brush.linearGradient(listOf(Ink, Color(0xFF101216), Color(0xFF17202C)),
             start = Offset.Zero, end = Offset(w * .92f, h * .76f)))
         for (index in 0..3) {
             val x = w * (.39f + index * .155f)
@@ -542,17 +556,64 @@ internal fun EmptyPanel(title: String, note: String, action: String, click: () -
 
 @Composable
 internal fun CatalogScreen(shelf: Shelf, model: AfterglowViewModel) {
-    LazyColumn(Modifier.fillMaxSize().background(Ink), contentPadding = PaddingValues(start = Rail, top = 25.dp, end = Rail, bottom = 56.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { IconAction(TvGlyph.BACK, "Back", "catalog/back", preferred = true) { model.openCatalog(null) } }
-        item { Heading(shelf.name, size = 38) }
-        items(shelf.titles, key = Title::key) { title ->
-            ListItem("catalog/${title.key}", title.name, title.provider, title.poster, title.allowHttp) { model.open(title) }
+    val favorites = remember(model.favorites) { model.favorites.mapTo(hashSetOf(), Title::key) }
+    val ranked = shelf.id.startsWith("ranked/")
+    BoxWithConstraints(Modifier.fillMaxSize().background(BrowseBackground)) {
+        val gap = 20.dp
+        val gridWidth = (maxWidth - BrowseRail * 2).coerceAtLeast(1.dp)
+        val columns = ((gridWidth + gap) / (148.dp + gap)).toInt().coerceAtLeast(2)
+        val cardWidth = (gridWidth - gap * (columns - 1)) / columns
+        val rows = remember(shelf.titles, columns) { shelf.titles.withIndex().chunked(columns) }
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = BrowseRail, top = 28.dp, end = BrowseRail, bottom = 56.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp)
+        ) {
+            item("catalog/header") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    IconAction(TvGlyph.BACK, "Back", "catalog/back", preferred = shelf.titles.isEmpty()) {
+                        model.openCatalog(null)
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Heading(shelf.name, size = 34)
+                        Muted("${shelf.titles.size} titles · Hold Select to favorite", size = 13)
+                    }
+                }
+            }
+            items(rows, key = { row -> row.first().value.key }) { row ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(gap)
+                ) {
+                    for ((index, title) in row) {
+                        val favorite = FavoriteAction(title.key in favorites) { model.toggleFavorite(title) }
+                        PortraitCard(
+                            title = title,
+                            id = "catalog/${title.key}",
+                            width = cardWidth,
+                            rank = if (ranked) index + 1 else null,
+                            preferred = index == 0,
+                            favorite = favorite
+                        ) { model.open(title) }
+                    }
+                    val remainder = columns - row.size
+                    if (remainder > 0) {
+                        repeat(remainder) {
+                            Spacer(Modifier.width(cardWidth))
+                        }
+                    }
+                }
+            }
+            if (shelf.nextOffset != null) item("catalog/load-more") {
+                Action(if (model.busy) "Loading…" else "Load more", TvGlyph.ADD, enabled = !model.busy) {
+                    model.nextPage(shelf)
+                }
+            }
+            model.notice?.let { item("catalog/notice") { Muted(it) } }
         }
-        if (shelf.nextOffset != null) item {
-            Action(if (model.busy) "Loading…" else "Load more", TvGlyph.ADD, enabled = !model.busy) { model.nextPage(shelf) }
-        }
-        model.notice?.let { item { Muted(it) } }
     }
 }
 

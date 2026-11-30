@@ -1,3 +1,23 @@
+# DASH 2.0.14 — Playback Overhaul, Audio Output & Subtitle Controls, and Category Browsing
+
+DASH 2.0.14 upgrades stream detection and playback reliability, introduces PCM vs. AVR passthrough audio controls and subtitle styling, and refines Android TV browsing, D-pad focus, and episode navigation.
+
+## ▶️ Playback & Stream Detection
+- **Extensionless HLS & DASH Sniffing:** Detects `#EXTM3U` playlists and `<MPD>` manifests on extensionless URLs, infers HLS MIME types from add-on stream badges, and forwards per-stream request headers (`behaviorHints.proxyHeaders.request` / `headers`) without overriding the User-Agent unless specified.
+- **Next Episode & Live Channel Controls:** Play the next episode directly from the player, switch Live TV channels with current EPG program info, view live torrent peer/seed/download rates while buffering, and preserve playback position when switching sources.
+- **Clearer Playback Errors:** Detects HTML error pages returned instead of media streams and surfaces actionable messages for unsupported formats, HTTP errors, and network failures.
+
+## 🔊 Audio Output & Subtitles
+- **Audio Output Preference:** Choose **PCM (Volume control)** (default, decodes surround audio to PCM when a device decoder exists so TV remote volume keys stay responsive) or **AVR Passthrough** in **Settings → Advanced**.
+- **Rich Audio Track Labels:** Displays channel layouts and codec details (such as `Atmos`, `E-AC3`, `DTS-HD`, `TrueHD`, `Opus`, `FLAC`, and `Vorbis`) in the track picker.
+- **Subtitle Styling & Parsing:** Configure external subtitle font size (`Small`, `Medium`, `Large`) and backdrop (`Dark box`, `Soft box`, `No box`) in **Settings → Advanced**, with proper sorting for out-of-order SRT/VTT cues and multi-speaker overlapping lines.
+
+## 📺 Browse, Search & Focus
+- **Category Filtering & Grid Views:** Filter Movies and Series by genre categories, open full **Continue Watching** and catalog grids via **See all** cards, and view remaining minutes or watched status on episode cards.
+- **Pure Black Theme & Focus Stability:** Updated the splash and browse surfaces to `#000000` and improved D-pad focus restoration across shelves, grids, and confirmation dialogs.
+
+---
+
 # DASH 2.0.10 — Add-on Source Tabs & Manual Source Selection
 
 DASH 2.0.10 reverts automatic source selection to ensure reliable, user-guided playback choices and adds dedicated add-on filter tabs to the source picker grid when multiple add-ons are installed.

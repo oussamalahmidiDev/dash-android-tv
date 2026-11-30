@@ -23,12 +23,20 @@ import com.frostwire.jlibtorrent.TorrentInfo
 import com.frostwire.jlibtorrent.swig.settings_pack.bool_types
 import com.frostwire.jlibtorrent.swig.settings_pack.int_types
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.Locale
+
+internal data class TorrentStats(
+    val peers: Int = 0,
+    val seeds: Int = 0,
+    val downloadBytesPerSec: Long = 0L
+)
 
 internal data class TorrentVideo(val index: Int, val name: String, val bytes: Long)
 
@@ -37,6 +45,9 @@ internal class TorrentEngine(context: Context, magnet: String) {
         private const val TAG = "AfterglowTorrent"
         val exclusive = Mutex()
     }
+
+    private val _stats = MutableStateFlow<TorrentStats?>(null)
+    val stats = _stats.asStateFlow()
 
     private val lock = Any()
     @Volatile private var canceled = false
@@ -116,6 +127,8 @@ internal class TorrentEngine(context: Context, magnet: String) {
             val status = candidate?.takeIf { it.isValid }?.status()
             val peers = status?.numPeers() ?: 0
             val seeds = status?.numSeeds() ?: 0
+            val downRate = status?.downloadRate()?.toLong() ?: 0L
+            _stats.value = TorrentStats(peers, seeds, downRate)
             val now = SystemClock.elapsedRealtime()
             if (now - lastStatusLog >= 5_000L) {
                 lastStatusLog = now
@@ -256,7 +269,9 @@ internal class TorrentEngine(context: Context, magnet: String) {
                 if (SystemClock.elapsedRealtime() >= nextStatus) {
                     val status = handle.status()
                     val error = status.errorCode().value()
-                    val downRateKb = status.downloadRate() / 1024
+                    val downRate = status.downloadRate().toLong()
+                    val downRateKb = downRate / 1024
+                    _stats.value = TorrentStats(status.numPeers(), status.numSeeds(), downRate)
                     Log.d(TAG,
                         "[BUFFER_WAIT] Waiting for piece $piece: peers=${status.numPeers()}, seeds=${status.numSeeds()}, downRate=${downRateKb}KB/s, bytesDone=${status.totalDone()}, errorCode=$error")
                     if (error != 0) {
