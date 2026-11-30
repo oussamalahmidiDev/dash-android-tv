@@ -8,18 +8,25 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -35,6 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -43,16 +51,20 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
@@ -60,6 +72,7 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -74,6 +87,9 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.CachePolicy
 import coil.request.ImageRequest
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 internal val Ink = Color(0xFF000000)
 internal val Slate = Color(0xFF1A1C20)
@@ -173,7 +189,7 @@ internal fun FocusScope(
 internal fun RemoteButton(
     id: String, modifier: Modifier = Modifier, preferred: Boolean = false,
     enabled: Boolean = true, filled: Boolean = false, radius: Int = 16,
-    focusBorderColor: Color = Ink,
+    focusBorderColor: Color = Color.Transparent,
     onLongClick: (() -> Unit)? = null, onLongClickLabel: String? = null,
     onClick: () -> Unit, content: @Composable (Boolean) -> Unit
 ) {
@@ -238,12 +254,20 @@ internal fun RemoteButton(
                 scaleY = scaleX
                 translationY = -2.dp.toPx() * lift
                 shadowElevation = 13.dp.toPx() * lift
+                ambientShadowColor = Ink
+                spotShadowColor = Ink
                 this.shape = shape
                 alpha = if (enabled) 1f else .48f
             }
             .clip(shape)
             .background(if (filled) Porcelain else if (focused) Slate else Color.Transparent)
-            .border(if (focused) 2.dp else 0.dp, if (focused) focusBorderColor else Color.Transparent, shape)
+            .then(
+                if (focused && focusBorderColor != Color.Transparent) {
+                    Modifier.border(2.dp, focusBorderColor, shape)
+                } else {
+                    Modifier
+                }
+            )
             .combinedClickable(remember { MutableInteractionSource() }, indication = null, enabled = enabled,
                 role = Role.Button, onLongClick = onLongClick, onLongClickLabel = onLongClickLabel, onClick = onClick),
         contentAlignment = Alignment.CenterStart
@@ -493,37 +517,299 @@ internal fun Modifier.onRemoteDown(action: () -> Boolean): Modifier = onPreviewK
     event.key == Key.DirectionDown && event.type == KeyEventType.KeyDown && action()
 }
 
+private val PrimaryNavTabs = listOf(Tab.HOME, Tab.MOVIES, Tab.SERIES, Tab.LIVE)
+
+@Composable
+private fun NavPillButton(
+    tab: Tab,
+    selected: Boolean,
+    requester: FocusRequester,
+    modifier: Modifier = Modifier,
+    onFocusChanged: (Boolean) -> Unit,
+    onActivate: () -> Unit,
+    content: @Composable (focused: Boolean) -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    var keyPressStartedHere by remember { mutableStateOf(false) }
+    Box(
+        modifier
+            .focusRequester(requester)
+            .onFocusChanged {
+                focused = it.isFocused
+                if (!focused) keyPressStartedHere = false
+                onFocusChanged(focused)
+            }
+            .onRemoteDown {
+                onActivate()
+                true
+            }
+            .onPreviewKeyEvent { event ->
+                val code = event.nativeKeyEvent.keyCode
+                val isSelect = code == KeyEvent.KEYCODE_DPAD_CENTER ||
+                    code == KeyEvent.KEYCODE_ENTER ||
+                    code == KeyEvent.KEYCODE_NUMPAD_ENTER
+                if (!isSelect) return@onPreviewKeyEvent false
+                when (event.type) {
+                    KeyEventType.KeyDown -> {
+                        if (event.nativeKeyEvent.repeatCount == 0) {
+                            keyPressStartedHere = true
+                            false
+                        } else if (!keyPressStartedHere) {
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    KeyEventType.KeyUp -> {
+                        if (!keyPressStartedHere) {
+                            true
+                        } else {
+                            keyPressStartedHere = false
+                            false
+                        }
+                    }
+                    else -> false
+                }
+            }
+            .semantics {
+                this.selected = selected
+                contentDescription = tab.title
+            }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                role = Role.Tab,
+                onClick = onActivate
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        content(focused)
+    }
+}
+
 @Composable
 private fun Navigation(
     model: AfterglowViewModel, modifier: Modifier, expandPlayer: (() -> Unit)?, enter: (Tab) -> Unit
 ) {
-    Row(modifier.fillMaxWidth()
-        .background(Brush.verticalGradient(listOf(BrowseBackground, BrowseBackground.copy(alpha = .95f), Color.Transparent)))
-        .padding(start = BrowseRail, end = BrowseRail, top = 13.dp, bottom = 17.dp).focusGroup(),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Brand()
-        Spacer(Modifier.width(14.dp))
-        for (tab in Tab.entries) {
-            val selected = tab == model.tab
-            RemoteButton("nav/${tab.name}", Modifier.onRemoteDown {
-                enter(tab)
-                true
-            }.semantics { this.selected = selected }, radius = 20, onClick = { enter(tab) }) { focused ->
-                val tint = if (focused) Ink else if (selected) Porcelain else Fog
+    val tabRequesters = remember { Tab.entries.associateWith { FocusRequester() } }
+    var focusedTab by remember { mutableStateOf<Tab?>(null) }
+    val scrollState = rememberScrollState()
+    val density = LocalDensity.current
+    val tabBounds = remember { mutableStateMapOf<Tab, Pair<Float, Float>>() }
+    val activePrimaryTab = model.tab.takeIf { it in PrimaryNavTabs }
+    val focusedPrimaryTab = focusedTab?.takeIf { it in PrimaryNavTabs }
+    val highlightedTab = focusedPrimaryTab ?: activePrimaryTab
+    val focusOnRightIcon = focusedTab == Tab.SEARCH || focusedTab == Tab.SETTINGS
+    val targetBounds = highlightedTab?.let { tabBounds[it] }
+
+    val indicatorX = remember { Animatable(0f) }
+    val indicatorWidth = remember { Animatable(0f) }
+    var indicatorReady by remember { mutableStateOf(false) }
+
+    LaunchedEffect(targetBounds) {
+        if (targetBounds == null) {
+            indicatorReady = false
+            return@LaunchedEffect
+        }
+        val (targetX, targetW) = targetBounds
+        if (!indicatorReady) {
+            indicatorX.snapTo(targetX)
+            indicatorWidth.snapTo(targetW)
+            indicatorReady = true
+        } else {
+            coroutineScope {
+                launch { indicatorX.animateTo(targetX, tween(220, easing = FastOutSlowInEasing)) }
+                launch { indicatorWidth.animateTo(targetW, tween(220, easing = FastOutSlowInEasing)) }
+            }
+        }
+    }
+
+    LaunchedEffect(highlightedTab, targetBounds) {
+        val (x, width) = targetBounds ?: return@LaunchedEffect
+        val viewport = scrollState.viewportSize
+        if (viewport > 0 && scrollState.maxValue > 0) {
+            val targetScroll = (x + width / 2f - viewport / 2f)
+                .roundToInt()
+                .coerceIn(0, scrollState.maxValue)
+            scrollState.animateScrollTo(targetScroll, tween(220, easing = FastOutSlowInEasing))
+        }
+    }
+
+    val indicatorAlpha by animateFloatAsState(
+        if (highlightedTab != null && indicatorReady) 1f else 0f,
+        tween(150),
+        label = "nav pill alpha"
+    )
+    val pillColor by animateColorAsState(
+        if (focusOnRightIcon) Color.White.copy(alpha = 0.14f) else Porcelain,
+        tween(180),
+        label = "nav pill color"
+    )
+
+    BoxWithConstraints(
+        modifier.fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        BrowseBackground.copy(alpha = 0.88f),
+                        BrowseBackground.copy(alpha = 0.44f),
+                        Color.Transparent
+                    )
+                )
+            )
+            .padding(horizontal = BrowseRail, vertical = 14.dp)
+            .focusGroup()
+    ) {
+        val showBrand = maxWidth >= 740.dp
+        if (showBrand) {
+            Box(Modifier.align(Alignment.CenterStart)) { Brand() }
+        }
+        val pillMaxWidth = if (showBrand) {
+            maxWidth - if (expandPlayer != null) 280.dp else 240.dp
+        } else {
+            maxWidth - if (expandPlayer != null) 116.dp else 0.dp
+        }
+        Row(
+            Modifier
+                .align(if (showBrand || expandPlayer == null) Alignment.Center else Alignment.CenterStart)
+                .widthIn(max = pillMaxWidth.coerceAtLeast(220.dp))
+                .graphicsLayer {
+                    shadowElevation = 14.dp.toPx()
+                    shape = CircleShape
+                    ambientShadowColor = Ink
+                    spotShadowColor = Ink
+                }
+                .clip(CircleShape)
+                .background(Color(0xFF14161B).copy(alpha = 0.90f))
+                .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                .padding(horizontal = 6.dp, vertical = 5.dp)
+                .focusRestorer(tabRequesters.getValue(model.tab))
+                .focusGroup(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier
+                    .weight(1f, fill = false)
+                    .horizontalScroll(scrollState)
+            ) {
+                if (indicatorAlpha > 0f && indicatorWidth.value > 0f) {
+                    Box(Modifier.matchParentSize()) {
+                        val wDp = with(density) { indicatorWidth.value.toDp() }
+                        Box(
+                            Modifier
+                                .offset { IntOffset(indicatorX.value.roundToInt(), 0) }
+                                .width(wDp)
+                                .fillMaxHeight()
+                                .graphicsLayer { alpha = indicatorAlpha }
+                                .background(pillColor, CircleShape)
+                        )
+                    }
+                }
                 Row(
-                    Modifier.background(if (focused) Porcelain else if (selected) Slate else Color.Transparent)
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Glyph(tab.glyph, tint, Modifier.size(17.dp))
-                    Text(tab.title, color = tint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    for (tab in PrimaryNavTabs) {
+                        val selected = tab == model.tab
+                        val activeOnPill = tab == highlightedTab && !focusOnRightIcon
+                        val textColor by animateColorAsState(
+                            when {
+                                activeOnPill -> Ink
+                                selected -> Porcelain
+                                else -> Color(0xFFC6CCD6)
+                            },
+                            tween(180),
+                            label = "nav tab text"
+                        )
+                        NavPillButton(
+                            tab = tab,
+                            selected = selected,
+                            requester = tabRequesters.getValue(tab),
+                            modifier = Modifier.onGloballyPositioned { coords ->
+                                tabBounds[tab] = coords.positionInParent().x to coords.size.width.toFloat()
+                            },
+                            onFocusChanged = { isFocused ->
+                                if (isFocused) focusedTab = tab
+                                else if (focusedTab == tab) focusedTab = null
+                            },
+                            onActivate = { enter(tab) }
+                        ) {
+                            Text(
+                                tab.title,
+                                color = textColor,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 17.dp, vertical = 9.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.width(6.dp))
+            Box(Modifier.width(1.dp).height(20.dp).background(Color.White.copy(alpha = 0.14f)))
+            Spacer(Modifier.width(6.dp))
+            NavPillButton(
+                tab = Tab.SEARCH,
+                selected = model.tab == Tab.SEARCH,
+                requester = tabRequesters.getValue(Tab.SEARCH),
+                onFocusChanged = { isFocused ->
+                    if (isFocused) focusedTab = Tab.SEARCH
+                    else if (focusedTab == Tab.SEARCH) focusedTab = null
+                },
+                onActivate = { enter(Tab.SEARCH) }
+            ) { focused ->
+                val active = focused || (model.tab == Tab.SEARCH && focusedTab == null)
+                val bg by animateColorAsState(
+                    when {
+                        active -> Porcelain
+                        model.tab == Tab.SEARCH -> Color.White.copy(alpha = 0.16f)
+                        else -> Color.Transparent
+                    },
+                    tween(180),
+                    label = "nav search bg"
+                )
+                Box(
+                    Modifier.size(38.dp).clip(CircleShape).background(bg),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Glyph(TvGlyph.SEARCH, if (active) Ink else Porcelain.copy(alpha = 0.88f), Modifier.size(19.dp))
+                }
+            }
+            Spacer(Modifier.width(6.dp))
+            NavPillButton(
+                tab = Tab.SETTINGS,
+                selected = model.tab == Tab.SETTINGS,
+                requester = tabRequesters.getValue(Tab.SETTINGS),
+                onFocusChanged = { isFocused ->
+                    if (isFocused) focusedTab = Tab.SETTINGS
+                    else if (focusedTab == Tab.SETTINGS) focusedTab = null
+                },
+                onActivate = { enter(Tab.SETTINGS) }
+            ) { focused ->
+                val active = focused || (model.tab == Tab.SETTINGS && focusedTab == null)
+                val bg by animateColorAsState(
+                    if (active) Porcelain else Color.White.copy(alpha = 0.14f),
+                    tween(180),
+                    label = "nav settings bg"
+                )
+                Box(
+                    Modifier.size(38.dp).clip(CircleShape).background(bg),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Glyph(TvGlyph.SETTINGS, if (active) Ink else Porcelain, Modifier.size(19.dp))
                 }
             }
         }
         if (expandPlayer != null) {
-            IconAction(TvGlyph.EXPAND, "Return to playback", "nav/live-player", onClick = expandPlayer)
-            IconAction(TvGlyph.CLOSE, "Close playback", "nav/close-player", onClick = model::exitPlayback)
+            Row(
+                Modifier.align(Alignment.CenterEnd).focusGroup(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconAction(TvGlyph.EXPAND, "Return to playback", "nav/live-player", onClick = expandPlayer)
+                IconAction(TvGlyph.CLOSE, "Close playback", "nav/close-player", onClick = model::exitPlayback)
+            }
         }
     }
 }
@@ -534,15 +820,6 @@ internal fun Brand() {
         Image(painterResource(R.drawable.dash_mark), contentDescription = null, modifier = Modifier.size(29.dp))
         Text("DASH", color = Porcelain, fontSize = 19.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
     }
-}
-
-private val Tab.glyph get() = when (this) {
-    Tab.HOME -> TvGlyph.HOME
-    Tab.SEARCH -> TvGlyph.SEARCH
-    Tab.MOVIES -> TvGlyph.MOVIES
-    Tab.SERIES -> TvGlyph.SERIES
-    Tab.LIVE -> TvGlyph.LIVE
-    Tab.SETTINGS -> TvGlyph.SETTINGS
 }
 
 @Composable

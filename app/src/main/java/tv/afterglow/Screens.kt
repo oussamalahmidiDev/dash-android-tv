@@ -152,7 +152,12 @@ internal fun LiveScreen(model: AfterglowViewModel) {
                     val back = if (channel == visible.firstOrNull()) backToCategories else Modifier
                     Row(Modifier.fillMaxWidth().then(back), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        RemoteButton("live/channel/${channel.key}", Modifier.weight(1f), onClick = { model.open(channel) }) {
+                        RemoteButton(
+                            "live/channel/${channel.key}",
+                            Modifier.weight(1f),
+                            focusBorderColor = Porcelain.copy(alpha = 0.85f),
+                            onClick = { model.open(channel) }
+                        ) {
                             Row(Modifier.fillMaxWidth().background(Slate).padding(12.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 Row(Modifier.weight(.32f).padding(end = 9.dp),

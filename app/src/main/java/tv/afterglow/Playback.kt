@@ -472,6 +472,7 @@ private fun Video(
     val playButtonFocus = remember { FocusRequester() }
     var timelineFocused by remember { mutableStateOf(false) }
     var focusTimeline by remember { mutableStateOf(false) }
+    var focusPlayButton by remember(player) { mutableStateOf(false) }
     var seekPreview by remember(player) { mutableStateOf<Long?>(null) }
     var liveEdgePosition by remember(player) { mutableLongStateOf(0L) }
     val maxSeekTarget = if (live) liveEdgePosition.coerceAtLeast(position) else duration
@@ -634,7 +635,13 @@ private fun Video(
         }
     }
 
-    fun showControls() { visible = true; activity++ }
+    fun showControls() {
+        if (!player.playWhenReady) {
+            overlayMemory.set("video-controls", "video/play")
+        }
+        visible = true
+        activity++
+    }
     fun rewind() {
         if (live) {
             if (player.isCurrentMediaItemSeekable) {
@@ -726,7 +733,12 @@ private fun Video(
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                val wasPlayRequested = playRequested
                 playRequested = playWhenReady
+                if (wasPlayRequested && !playWhenReady) {
+                    overlayMemory.set("video-controls", "video/play")
+                    focusPlayButton = true
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -834,6 +846,19 @@ private fun Video(
         if (!minimized) {
             wasExpanded = true
             showControls()
+            if (!player.playWhenReady) {
+                focusPlayButton = true
+            }
+        }
+    }
+    LaunchedEffect(focusPlayButton) {
+        if (focusPlayButton) {
+            if (!minimized && visible && error == null && trackType == null &&
+                !showSourcePicker && !showSubtitlePicker && !focusTimeline) {
+                withFrameNanos { }
+                playButtonFocus.tryFocus()
+            }
+            focusPlayButton = false
         }
     }
     LaunchedEffect(minimized, visible, playing, activity, trackType, showSourcePicker, showSubtitlePicker, error) {
@@ -1124,7 +1149,7 @@ private fun Video(
                                 horizontalArrangement = Arrangement.spacedBy(if (maxWidth < 275.dp) 4.dp else 10.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 if (hasMultipleLiveChannels) {
-                                    IconAction(TvGlyph.BACK, "Previous channel", "video/channel-prev") {
+                                    IconAction(TvGlyph.CHEVRON_LEFT, "Previous channel", "video/channel-prev") {
                                         model.switchLiveChannel(-1)
                                     }
                                     IconAction(TvGlyph.NEXT, "Next channel", "video/channel-next") {

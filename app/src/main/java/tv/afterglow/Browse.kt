@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
@@ -26,7 +27,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -134,6 +137,18 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
         val listState = rememberLazyListState()
         val coroutineScope = rememberCoroutineScope()
         var carouselHasFocus by remember { mutableStateOf(false) }
+        val categoriesFocus = remember { FocusRequester() }
+        val afterCategoriesFocus = remember { FocusRequester() }
+        val hasCategories = kind != null && categories.isNotEmpty()
+        val hasCategoryResults = activeCategory != "All" && categoryTitles.isNotEmpty()
+        val hasRowBelowCategories = hasCategoryResults || visibleShelves.isNotEmpty()
+        val firstShelfAfterCategoriesIndex = listOf(
+            featured.isNotEmpty(),
+            progress.isNotEmpty(),
+            favorites.isNotEmpty(),
+            favoriteChannels.isNotEmpty(),
+            hasCategories
+        ).count { it }
         SpotlightColumn(
             state = listState,
             contentPadding = PaddingValues(top = if (featured.isEmpty()) 74.dp else 0.dp, bottom = 56.dp),
@@ -208,7 +223,26 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
                 val allCategories = listOf("All") + categories
                 BrowseShelf("Categories", "categories") {
                     LazyRow(
-                        modifier = Modifier.focusGroup(),
+                        modifier = Modifier
+                            .focusRequester(categoriesFocus)
+                            .focusRestorer()
+                            .then(
+                                if (hasRowBelowCategories) {
+                                    Modifier.onRemoteDown {
+                                        if (!afterCategoriesFocus.tryFocus()) {
+                                            coroutineScope.launch {
+                                                listState.animateScrollToItem(firstShelfAfterCategoriesIndex)
+                                                withFrameNanos { }
+                                                afterCategoriesFocus.tryFocus()
+                                            }
+                                        }
+                                        true
+                                    }
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .focusGroup(),
                         contentPadding = PaddingValues(start = BrowseRail, end = BrowseRail, top = 4.dp, bottom = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -239,13 +273,22 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
                     }
                 }
             }
-            if (activeCategory != "All" && categoryTitles.isNotEmpty()) item("category-results") {
+            if (hasCategoryResults) item("category-results") {
                 val label = "$activeCategory ${if (kind == Kind.SERIES) "TV Shows" else "Movies"}"
                 BrowseShelf(label, "category-results") {
-                    ShelfStrip(gap) {
-                        itemsIndexed(categoryTitles.take(30), key = { _, title -> title.key }) { _, title ->
-                            PortraitCard(title, "category/$activeCategory/${title.key}", portraitWidth, null, false) {
-                                model.open(title)
+                    key(activeCategory) {
+                        ShelfStrip(gap, Modifier.focusRequester(afterCategoriesFocus).focusRestorer()) {
+                            itemsIndexed(categoryTitles.take(30), key = { _, title -> title.key }) { _, title ->
+                                PortraitCard(
+                                    title,
+                                    "category/$activeCategory/${title.key}",
+                                    portraitWidth,
+                                    null,
+                                    false,
+                                    modifier = Modifier.focusProperties { if (hasCategories) up = categoriesFocus }
+                                ) {
+                                    model.open(title)
+                                }
                             }
                         }
                     }
@@ -253,17 +296,29 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
             }
             itemsIndexed(visibleShelves, key = { _, shelf -> shelf.id }) { shelfIndex, shelf ->
                 val ranked = shelf.id.startsWith("ranked/")
+                val isFirstAfterCategories = hasCategories && !hasCategoryResults && shelfIndex == 0
+                val stripModifier = if (isFirstAfterCategories) {
+                    Modifier.focusRequester(afterCategoriesFocus).focusRestorer()
+                } else {
+                    Modifier
+                }
+                val cardUpModifier = if (isFirstAfterCategories) {
+                    Modifier.focusProperties { up = categoriesFocus }
+                } else {
+                    Modifier
+                }
                 BrowseShelf(shelf.name, shelf.id, onOpen = { model.openCatalog(shelf.id) }) {
-                    ShelfStrip(gap) {
+                    ShelfStrip(gap, stripModifier) {
                         itemsIndexed(shelf.titles.take(24), key = { _, title -> title.key }) { index, title ->
                             PortraitCard(title, "${shelf.id}/${title.key}", portraitWidth,
                                 if (ranked) index + 1 else null,
-                                featured.isEmpty() && progress.isEmpty() && favorites.isEmpty() && favoriteChannels.isEmpty() && categories.isEmpty() && shelfIndex == 0 && index == 0
+                                featured.isEmpty() && progress.isEmpty() && favorites.isEmpty() && favoriteChannels.isEmpty() && categories.isEmpty() && shelfIndex == 0 && index == 0,
+                                modifier = cardUpModifier
                             ) { model.open(title) }
                         }
                         if (!ranked && activeCategory == "All" && (shelf.titles.size > 12 || shelf.nextOffset != null)) {
                             item("${shelf.id}/see-all") {
-                                SeeAllCard("${shelf.id}/see-all", portraitWidth, portraitWidth * 1.5f) {
+                                SeeAllCard("${shelf.id}/see-all", portraitWidth, portraitWidth * 1.5f, cardUpModifier) {
                                     model.openCatalog(shelf.id)
                                 }
                             }
@@ -312,8 +367,8 @@ internal fun ShelfStrip(gap: Dp, modifier: Modifier = Modifier, content: LazyLis
 }
 
 @Composable
-private fun SeeAllCard(id: String, width: Dp, height: Dp, onClick: () -> Unit) {
-    RemoteButton(id, Modifier.size(width, height), radius = 14, onClick = onClick) { focused ->
+private fun SeeAllCard(id: String, width: Dp, height: Dp, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    RemoteButton(id, modifier.size(width, height), radius = 14, onClick = onClick) { focused ->
         val shape = RoundedCornerShape(14.dp)
         val tint = if (focused) Ink else Porcelain
         Column(

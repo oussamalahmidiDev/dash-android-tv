@@ -1,3 +1,21 @@
+# DASH 2.0.15 — Floating Pill Navigation, Modern Player Icons & Focus Polish
+
+DASH 2.0.15 introduces a floating pill navigation bar, modernizes the player iconography, and polishes D-pad focus behavior across playback and browsing.
+
+## 🧭 Floating Pill Navigation Bar
+- **Modern Pill Tab Bar:** Centered translucent dark capsule bar with `Home`, `Movies`, `Series`, and `Live TV` tabs, separated by a subtle divider from dedicated **Search** and **Settings** icon buttons on the right.
+- **Smooth Sliding & Scrolling:** The active pill indicator glides smoothly across tabs, and horizontal scrolling centers overflowing items smoothly on narrower viewports.
+
+## ▶️ Player Icons, Pause Focus & Button Shadows
+- **Outlined & Rounded Player Icons:** Replaced solid/classical player icons with outlined, rounded-corner Play, Pause, Skip Next, Audio Waveform, Captions, Picture-in-Picture, Expand, and squircle Source Grid icons.
+- **Immediate Play/Pause Focus on Pause:** Pausing playback (or opening player controls while paused) now moves D-pad focus straight to the Play/Pause button instead of the last focused overlay control.
+- **Dark-Shadow Button Focus:** Removed the dark focus border around circular/pill buttons so focused controls use clean dark elevation shadows while artwork and channel cards keep their light highlight border.
+
+## 📺 Category Navigation Fix
+- **Movies & Series Category Tabs:** Fixed `DPAD_DOWN` inside the `Categories` row so pressing Down jumps directly into the movies/shows shelf below (and pressing Up returns to the active category tab).
+
+---
+
 # DASH 2.0.14 — Playback Overhaul, Audio Output & Subtitle Controls, and Category Browsing
 
 DASH 2.0.14 upgrades stream detection and playback reliability, introduces PCM vs. AVR passthrough audio controls and subtitle styling, and refines Android TV browsing, D-pad focus, and episode navigation.
