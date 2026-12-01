@@ -1,3 +1,15 @@
+# DASH 2.1.0 — Android Phone Edition
+
+DASH 2.1.0 introduces a dedicated **Android Phone** build (`tv.afterglow.phone`) alongside the existing **Android TV** build (`tv.afterglow`), sharing 100% of the core Stremio, IPTV/XMLTV, Torrent, Room encryption, and Media3 audio/subtitle engine while delivering a touch-first mobile UI.
+
+## 📱 Android Phone UI
+- **Portrait Browsing & Floating Pill Navigation:** Top `DASH` brand bar with Search and Settings icons, plus an animated bottom floating pill navigation bar (`Home`, `Movies`, `Series`, `Live`).
+- **Swipeable Featured Spotlight & Browse Shelves:** `HorizontalPager` spotlight carousel with dot indicators, `Categories` genre chips, tappable `See all >` shelf headers, and quick-remove `Continue Watching` cards.
+- **Mobile Detail, Live TV, Search & Settings:** Expandable plot descriptions, vertical episode rows, provider-tabbed source cards with dedicated `Info` buttons, stacked Live TV EPG cards, inline search/URL fields, and `FlowRow` playlist group classification.
+- **Touch Video Player & Docked Mini-Player:** Enters landscape fullscreen automatically (with a `Portrait`/`Landscape` toggle), tap-to-toggle overlay, double-tap seek (`-10s` / `+30s`) and center controls using `REWIND`/`FORWARD` icons, touch scrub `Slider`, scrollable `ModalBottomSheet` pickers for Subtitles (with timing delay & filters), Audio tracks, and Sources, and a docked bottom mini-player bar.
+
+---
+
 # DASH 2.0.16 — Performance & Smoothness Optimization
 
 DASH 2.0.16 delivers major performance optimizations, elimination of UI micro-stutters during D-pad navigation, accelerated subtitle parsing, and thread-safe source caching.

@@ -187,7 +187,6 @@ internal fun LiveScreen(model: AfterglowViewModel) {
     }
 }
 
-private const val FAVORITES_GROUP = "\u0000favorites"
 private val guideClock = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
 private val defaultZoneId: ZoneId by lazy { ZoneId.systemDefault() }
 
@@ -719,16 +718,6 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
         }
     }
 }
-
-private fun seasonLabel(season: Int?) = when (season) {
-    null -> "Other episodes"
-    0 -> "Specials"
-    else -> "Season $season"
-}
-
-private val EpisodeCardGradient = Brush.verticalGradient(
-    0f to Color.Transparent, .34f to Color.Transparent, 1f to Ink.copy(alpha = .97f)
-)
 
 @Composable
 private fun EpisodeCard(

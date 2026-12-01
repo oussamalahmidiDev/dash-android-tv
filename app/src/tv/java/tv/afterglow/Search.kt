@@ -37,12 +37,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private val SearchKinds = listOf(Kind.MOVIE, Kind.SERIES, Kind.LIVE)
-
 private data class SearchRowGroup(val rows: List<List<Title>>, val cardWidth: Dp)
-
-internal fun shouldShowSearchFilterTabs(query: String, hasResults: Boolean): Boolean =
-    query.isNotBlank() && hasResults
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

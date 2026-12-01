@@ -59,19 +59,6 @@ internal fun SpotlightColumn(
     }
 }
 
-internal fun featuredTitles(shelves: List<Shelf>, kind: Kind?): List<Title> {
-    val cinemetaPrefix = "${cinemetaDefault.key}/"
-    val ordered = shelves.sortedByDescending { it.id.startsWith(cinemetaPrefix) }
-    fun titles(type: Kind) = ordered.asSequence().filter { it.kind == type }.flatMap { it.titles.asSequence() }
-        .filter { it.backdrop.isNotBlank() || it.poster.isNotBlank() }.distinctBy(Title::key).take(8).toList()
-    if (kind != null) return titles(kind)
-    val movies = titles(Kind.MOVIE)
-    val shows = titles(Kind.SERIES)
-    return (0 until maxOf(movies.size, shows.size)).flatMap { index ->
-        listOfNotNull(movies.getOrNull(index), shows.getOrNull(index))
-    }.take(8)
-}
-
 @Composable
 internal fun FeaturedCarousel(model: AfterglowViewModel, titles: List<Title>, height: Dp) {
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
@@ -120,28 +107,6 @@ internal fun FeaturedCarousel(model: AfterglowViewModel, titles: List<Title>, he
     }
 }
 
-private val BackdropHorizontalGradient = Brush.horizontalGradient(
-    0f to Ink, .28f to Ink.copy(alpha = .95f), .46f to Ink.copy(alpha = .62f),
-    .68f to Ink.copy(alpha = .14f), 1f to Ink.copy(alpha = .08f)
-)
-
-@Composable
-internal fun BoxScope.SpotlightBackdrop(title: Title, floor: Color) {
-    Prism(Modifier.matchParentSize())
-    val hasBackdrop = title.backdrop.isNotBlank()
-    Artwork(title.backdrop.ifBlank { title.poster }, title.allowHttp,
-        Modifier.align(Alignment.CenterEnd).fillMaxWidth(if (hasBackdrop) 1f else .64f).fillMaxHeight(),
-        alignment = Alignment.CenterEnd)
-    Box(Modifier.matchParentSize().background(BackdropHorizontalGradient))
-    val floorGradient = remember(floor) {
-        Brush.verticalGradient(
-            0f to Ink.copy(alpha = .58f), .27f to Color.Transparent, .58f to Color.Transparent,
-            .87f to floor.copy(alpha = .62f), 1f to floor
-        )
-    }
-    Box(Modifier.matchParentSize().background(floorGradient))
-}
-
 @Composable
 internal fun SpotlightTitle(title: Title, compact: Boolean = false) {
     var logoReady by remember(title.logo) { mutableStateOf(false) }
@@ -155,13 +120,6 @@ internal fun SpotlightTitle(title: Title, compact: Boolean = false) {
             fontSize = if (compact) 35.sp else 46.sp, lineHeight = if (compact) 37.sp else 48.sp,
             fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
-}
-
-@Composable
-internal fun SpotlightMetadata(title: Title) {
-    val format = if (title.kind == Kind.SERIES) "TV Show" else "Movie"
-    Muted(listOf(format, title.genre, title.year, title.runtime).filter(String::isNotBlank).joinToString("  ·  "),
-        size = 14, maxLines = 1)
 }
 
 @Composable

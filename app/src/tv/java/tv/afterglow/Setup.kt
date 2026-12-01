@@ -24,16 +24,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
-internal const val STARTER_IPTV = "https://iptv-org.github.io/iptv/index.m3u"
-internal const val STARTER_TORRENTIO = "https://torrentio.strem.fun/providers=yts,1337x,rarbg,thepiratebay|sort=seeders/manifest.json"
-
-@Composable
-internal fun DashSplash() {
-    Box(Modifier.fillMaxSize().background(Ink), contentAlignment = Alignment.Center) {
-        Image(painterResource(R.drawable.dash_mark), contentDescription = "DASH", modifier = Modifier.size(96.dp))
-    }
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun WelcomeSetup(model: AfterglowViewModel) {

@@ -1,0 +1,1298 @@
+package tv.afterglow
+
+import android.app.ActivityManager
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+
+private val guideClock = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+private val defaultZoneId: ZoneId by lazy { ZoneId.systemDefault() }
+
+@Composable
+internal fun LiveScreen(model: AfterglowViewModel) {
+    val local = model.local
+    val channels = remember(local) { local.liveTitles }
+    val groups = remember(channels) { channels.map(Title::group).distinct() }
+    val favoriteKeys = remember(model.favorites) {
+        model.favorites.filter { it.kind == Kind.LIVE }.mapTo(hashSetOf(), Title::key)
+    }
+    val selected = model.liveGroup
+    val visible = remember(channels, selected, favoriteKeys) {
+        when (selected) {
+            null -> channels
+            FAVORITES_GROUP -> channels.filter { it.key in favoriteKeys }
+            else -> channels.filter { it.group == selected }
+        }
+    }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val bottomPadding = LocalBottomChromePadding.current
+
+    fun enterGroup(group: String?) {
+        model.group(group)
+        scope.launch { listState.scrollToItem(0) }
+    }
+
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(30_000)
+        }
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(BrowseBackground)
+            .statusBarsPadding()
+            .padding(top = 68.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Column(Modifier.padding(horizontal = PhoneMargin)) {
+            Heading("Live TV", size = 28)
+            Muted("Your channels, now and next.", size = 13)
+        }
+        if (channels.isEmpty()) {
+            Column(
+                Modifier.padding(horizontal = PhoneMargin, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Muted(
+                    if (local.playlist == null) "Add an IPTV playlist to tune live channels."
+                    else "Set at least one playlist group to Live TV to see channels here."
+                )
+                PhoneAction("Open Settings", TvGlyph.SETTINGS, primary = true) { model.go(Tab.SETTINGS) }
+            }
+        } else {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = PhoneMargin, vertical = 4.dp)
+            ) {
+                item {
+                    PhoneAction("All channels", TvGlyph.GRID, primary = selected == null) { enterGroup(null) }
+                }
+                item {
+                    PhoneAction("Favorites", TvGlyph.STAR, primary = selected == FAVORITES_GROUP) {
+                        enterGroup(FAVORITES_GROUP)
+                    }
+                }
+                items(groups, key = { it }) { group ->
+                    PhoneAction(group, TvGlyph.FOLDER, primary = selected == group) { enterGroup(group) }
+                }
+            }
+
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(),
+                state = listState,
+                contentPadding = PaddingValues(start = PhoneMargin, end = PhoneMargin, top = 4.dp, bottom = bottomPadding),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (visible.isEmpty()) item {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Muted("Add a channel to Favorites using the star beside it.")
+                        PhoneAction("Browse all channels", TvGlyph.GRID) { enterGroup(null) }
+                    }
+                }
+                items(visible, key = Title::key) { channel ->
+                    val entry = local.entryIndex[channel.id.removePrefix("iptv:")]
+                    val guide = local.schedule[entry?.channelId].orEmpty()
+                    val current = guide.lastOrNull { it.start <= now && it.end > now }
+                    val next = guide.firstOrNull { it.start > now }
+                    val favorite = channel.key in favoriteKeys
+
+                    Surface(
+                        onClick = { model.open(channel) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = Slate,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(13.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (channel.poster.isNotBlank()) {
+                                    Artwork(
+                                        channel.poster,
+                                        channel.allowHttp,
+                                        Modifier.size(44.dp, 28.dp),
+                                        ContentScale.Fit
+                                    )
+                                } else {
+                                    Glyph(TvGlyph.LIVE, Fog, Modifier.size(22.dp))
+                                }
+                                Text(
+                                    channel.name,
+                                    Modifier.weight(1f),
+                                    color = Porcelain,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Box(
+                                    Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .semantics {
+                                            contentDescription = if (favorite) "Remove ${channel.name} from favorites"
+                                            else "Add ${channel.name} to favorites"
+                                        }
+                                        .clickable { model.toggleFavorite(channel) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Glyph(
+                                        if (favorite) TvGlyph.STAR_FILLED else TvGlyph.STAR,
+                                        if (favorite) Porcelain else Fog,
+                                        Modifier.size(18.dp)
+                                    )
+                                }
+                                Glyph(TvGlyph.PLAY, Porcelain, Modifier.size(18.dp))
+                            }
+                            if (current != null || next != null) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (current != null) {
+                                        ProgrammeLine("On now", current)
+                                    }
+                                    if (next != null) {
+                                        ProgrammeLine("Up next", next, mutedTitle = true)
+                                    }
+                                }
+                            } else {
+                                Muted("No programme listed", size = 12)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProgrammeLine(prefix: String, program: Program, mutedTitle: Boolean = false) {
+    val from = guideClock.format(Instant.ofEpochMilli(program.start).atZone(defaultZoneId))
+    val to = guideClock.format(Instant.ofEpochMilli(program.end).atZone(defaultZoneId))
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            "$prefix:",
+            color = if (mutedTitle) Fog else Glacier,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        Text(
+            program.title,
+            Modifier.weight(1f),
+            color = if (mutedTitle) Fog else Porcelain,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text("$from–$to", color = Fog, fontSize = 11.sp)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun SettingsScreen(
+    model: AfterglowViewModel,
+    initialSection: SettingsSection = SettingsSection.IPTV,
+    returnToSources: (() -> Unit)? = null
+) {
+    var sectionLabel by rememberSaveable { mutableStateOf(initialSection.label) }
+    val section = SettingsSection.entries.firstOrNull { it.label == sectionLabel } ?: SettingsSection.IPTV
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    val playlist = model.local.playlist
+    var playlistUrl by remember(playlist?.url) { mutableStateOf(playlist?.url.orEmpty()) }
+    var guideUrl by remember(playlist?.guide) { mutableStateOf(playlist?.guide.orEmpty()) }
+    var newPlaylistHttp by rememberSaveable(playlist != null) { mutableStateOf(false) }
+    val playlistHttp = playlist?.allowHttp ?: newPlaylistHttp
+    var addonUrl by remember { mutableStateOf("") }
+    var addonHttp by rememberSaveable { mutableStateOf(false) }
+    var editingAddon by remember { mutableStateOf<Addon?>(null) }
+    var confirm by remember { mutableStateOf(false) }
+    var confirmPlaylistRemoval by remember { mutableStateOf(false) }
+    var confirmReset by remember { mutableStateOf(false) }
+    var resetFailed by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val status = model.settingsStatus?.takeIf { it.section == section || it.phase == StatusPhase.WORKING }
+    val bottomPadding = LocalBottomChromePadding.current
+
+    val openSection: (SettingsSection) -> Unit = {
+        sectionLabel = it.label
+        confirm = false
+    }
+
+    Box(Modifier.fillMaxSize().background(BrowseBackground).imePadding()) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            state = listState,
+            contentPadding = PaddingValues(
+                start = PhoneMargin,
+                end = PhoneMargin,
+                top = if (returnToSources == null) 16.dp else 16.dp,
+                bottom = if (status == null) bottomPadding else bottomPadding + 52.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item("header") {
+                Column(
+                    Modifier
+                        .statusBarsPadding()
+                        .padding(top = if (returnToSources == null) 54.dp else 0.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (returnToSources != null) {
+                        PhoneIconAction(TvGlyph.BACK, "Back to sources", onClick = returnToSources)
+                    }
+                    Heading("Settings", size = 28)
+                    Muted("Manage the sources and playback on this device.", size = 13)
+                }
+            }
+            item("sections") {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val sections = if (returnToSources == null) SettingsSection.entries else listOf(initialSection)
+                    items(sections) { page ->
+                        val icon = when (page) {
+                            SettingsSection.IPTV -> TvGlyph.LIVE
+                            SettingsSection.ADDONS -> TvGlyph.LINK
+                            SettingsSection.PLAYBACK -> TvGlyph.PLAY
+                        }
+                        PhoneAction(page.label, icon, primary = section == page) { openSection(page) }
+                    }
+                }
+            }
+            if (status == null && (model.busy || model.notice != null)) item("notice") {
+                Muted(if (model.busy) "Working…" else model.notice.orEmpty())
+            }
+            when (section) {
+                SettingsSection.IPTV -> {
+                    item("iptv-title") {
+                        Heading("IPTV playlist", size = 20)
+                        Spacer(Modifier.height(3.dp))
+                        Muted(
+                            if (playlist == null) "Enter your playlist URL and an optional XMLTV guide URL."
+                            else "${model.local.entries.size} entries imported. Classify groups to organize live TV and on-demand titles.",
+                            size = 13
+                        )
+                    }
+                    item("iptv-fields") {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            PhoneUrlField(playlistUrl, { playlistUrl = it }, "M3U playlist URL")
+                            PhoneUrlField(guideUrl, { guideUrl = it }, "XMLTV guide URL (optional)")
+                        }
+                    }
+                    item("iptv-controls") {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PhoneAction(
+                                if (playlistHttp) "HTTP allowed" else "HTTPS only",
+                                if (playlistHttp) TvGlyph.UNLOCK else TvGlyph.LOCK,
+                                enabled = !model.busy
+                            ) {
+                                if (playlist == null) newPlaylistHttp = !playlistHttp
+                                else model.setPlaylistHttp(!playlistHttp)
+                            }
+                            PhoneAction(
+                                if (playlist == null) "Import playlist" else "Save and import",
+                                TvGlyph.DOWNLOAD,
+                                enabled = !model.busy && playlistUrl.isNotBlank(),
+                                primary = true
+                            ) {
+                                keyboard?.hide()
+                                model.importPlaylist(playlistUrl, guideUrl, playlistHttp, true)
+                            }
+                            if (playlist != null) {
+                                PhoneAction("Classify groups", TvGlyph.GRID, enabled = !model.busy) {
+                                    model.showGroups(true)
+                                }
+                                PhoneAction("Refresh", TvGlyph.RETRY, enabled = !model.busy, onClick = model::refreshPlaylist)
+                                PhoneAction(
+                                    if (confirmPlaylistRemoval) "Confirm removal" else "Remove",
+                                    TvGlyph.TRASH,
+                                    enabled = !model.busy
+                                ) {
+                                    if (confirmPlaylistRemoval) model.removePlaylist()
+                                    confirmPlaylistRemoval = !confirmPlaylistRemoval
+                                }
+                            }
+                        }
+                    }
+                }
+                SettingsSection.ADDONS -> {
+                    val isEditing = editingAddon != null
+                    item("addons-title") {
+                        Heading(if (isEditing) "Edit add-on" else "Add-ons", size = 20)
+                        Spacer(Modifier.height(3.dp))
+                        Muted(
+                            if (isEditing) "Update the manifest URL or connection security for ${editingAddon?.name.orEmpty()}."
+                            else "Add an add-on using the URL to its manifest.json.",
+                            size = 13
+                        )
+                    }
+                    item("addons-controls") {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            PhoneUrlField(addonUrl, { addonUrl = it }, "Manifest URL")
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                PhoneAction(
+                                    if (addonHttp) "HTTP allowed" else "HTTPS only",
+                                    if (addonHttp) TvGlyph.UNLOCK else TvGlyph.LOCK
+                                ) { addonHttp = !addonHttp }
+                                PhoneAction(
+                                    if (isEditing) "Save" else "Install",
+                                    if (isEditing) TvGlyph.CHECK else TvGlyph.DOWNLOAD,
+                                    enabled = !model.busy && addonUrl.isNotBlank(),
+                                    primary = true
+                                ) {
+                                    keyboard?.hide()
+                                    val current = editingAddon
+                                    if (current != null) {
+                                        model.updateAddon(current, addonUrl, addonHttp) {
+                                            editingAddon = null
+                                            addonUrl = ""
+                                            addonHttp = false
+                                        }
+                                    } else {
+                                        model.installAddon(addonUrl, addonHttp) {
+                                            addonUrl = ""
+                                            addonHttp = false
+                                        }
+                                    }
+                                }
+                                if (isEditing) {
+                                    PhoneAction("Cancel", TvGlyph.CLOSE, enabled = !model.busy) {
+                                        editingAddon = null
+                                        addonUrl = ""
+                                        addonHttp = false
+                                    }
+                                }
+                                if (model.addons.isNotEmpty()) {
+                                    PhoneAction("Refresh catalogs", TvGlyph.RETRY, enabled = !model.busy, onClick = model::refreshCatalogs)
+                                }
+                            }
+                        }
+                    }
+                    items(model.addons, key = Addon::key) { addon ->
+                        Surface(
+                            Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = Slate,
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+                        ) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            addon.name,
+                                            color = if (addon.enabled) Porcelain else Fog,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        if (!addon.enabled) {
+                                            Text("(Disabled)", color = Fog, fontSize = 12.sp)
+                                        }
+                                    }
+                                    Muted(
+                                        "${addon.catalogs.size} catalogs · ${if (addon.allowHttp) "HTTP allowed" else "HTTPS only"}",
+                                        size = 12
+                                    )
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    PhoneAction(
+                                        if (addon.enabled) "Disable" else "Enable",
+                                        if (addon.enabled) TvGlyph.LOCK else TvGlyph.UNLOCK,
+                                        enabled = !model.busy
+                                    ) { model.toggleAddon(addon) }
+                                    PhoneAction("Edit", TvGlyph.EDIT, enabled = !model.busy) {
+                                        editingAddon = addon
+                                        addonUrl = addon.url
+                                        addonHttp = addon.allowHttp
+                                        coroutineScope.launch { listState.animateScrollToItem(0) }
+                                    }
+                                    PhoneAction("Remove", TvGlyph.TRASH, enabled = !model.busy) {
+                                        if (editingAddon?.key == addon.key) {
+                                            editingAddon = null
+                                            addonUrl = ""
+                                            addonHttp = false
+                                        }
+                                        model.removeAddon(addon)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                SettingsSection.PLAYBACK -> {
+                    item("playback-subtitles-title") {
+                        Heading("Default subtitle language", size = 20)
+                        Spacer(Modifier.height(3.dp))
+                        Muted("Automatically enable subtitles matching this language on playback.", size = 13)
+                    }
+                    item("playback-subtitles-actions") {
+                        val subtitles = listOf("English", "Spanish", "French", "German", "Arabic", "Off")
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            subtitles.forEach { lang ->
+                                val selected = model.defaultSubtitleLanguage.equals(lang, ignoreCase = true)
+                                PhoneAction(lang, if (selected) TvGlyph.CHECK else TvGlyph.SUBTITLES, primary = selected) {
+                                    model.updateDefaultSubtitleLanguage(lang)
+                                }
+                            }
+                        }
+                    }
+                    item("playback-quality-title") {
+                        Spacer(Modifier.height(4.dp))
+                        Heading("Preferred quality", size = 20)
+                        Spacer(Modifier.height(3.dp))
+                        Muted("Highlight streams matching this resolution in the source picker.", size = 13)
+                    }
+                    item("playback-quality-actions") {
+                        val qualities = listOf("4K", "1080p", "720p")
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            qualities.forEach { q ->
+                                val selected = model.defaultQuality.equals(q, ignoreCase = true)
+                                PhoneAction(q, if (selected) TvGlyph.CHECK else TvGlyph.MOVIES, primary = selected) {
+                                    model.updateDefaultQuality(q)
+                                }
+                            }
+                        }
+                    }
+                    item("playback-subtitle-style-title") {
+                        Spacer(Modifier.height(4.dp))
+                        Heading("Subtitle appearance", size = 20)
+                        Spacer(Modifier.height(3.dp))
+                        Muted("Adjust text size and backdrop for external subtitles.", size = 13)
+                    }
+                    item("playback-subtitle-style-actions") {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf("Small" to 18, "Medium" to 22, "Large" to 28).forEach { (label, sizeSp) ->
+                                val selected = model.subtitleFontSize == sizeSp
+                                PhoneAction("Size: $label", if (selected) TvGlyph.CHECK else TvGlyph.SUBTITLES, primary = selected) {
+                                    model.updateSubtitleFontSize(sizeSp)
+                                }
+                            }
+                            listOf("Dark box" to 0.72f, "Soft box" to 0.40f, "No box" to 0f).forEach { (label, alpha) ->
+                                val selected = kotlin.math.abs(model.subtitleBgAlpha - alpha) < 0.05f
+                                PhoneAction(label, if (selected) TvGlyph.CHECK else TvGlyph.EYE, primary = selected) {
+                                    model.updateSubtitleBgAlpha(alpha)
+                                }
+                            }
+                        }
+                    }
+                    item("audio-output-title") {
+                        Spacer(Modifier.height(4.dp))
+                        Heading("Audio output", size = 20)
+                        Spacer(Modifier.height(3.dp))
+                        Muted("Decode audio to PCM so device volume always works, or pass bitstreams to an external HDMI/USB DAC.", size = 13)
+                    }
+                    item("audio-output-actions") {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PhoneAction(
+                                "PCM (Volume control)",
+                                if (!model.audioPassthrough) TvGlyph.CHECK else TvGlyph.AUDIO,
+                                primary = !model.audioPassthrough
+                            ) { model.updateAudioPassthrough(false) }
+                            PhoneAction(
+                                "External Passthrough",
+                                if (model.audioPassthrough) TvGlyph.CHECK else TvGlyph.AUDIO_TRACKS,
+                                primary = model.audioPassthrough
+                            ) { model.updateAudioPassthrough(true) }
+                        }
+                    }
+                    item("p2p-copy") {
+                        Spacer(Modifier.height(4.dp))
+                        Heading("Peer-to-peer playback", size = 20)
+                        Spacer(Modifier.height(3.dp))
+                        Muted("When you play a torrent, peers can see your connection IP and receive pieces uploaded by this device.", size = 13)
+                    }
+                    item("p2p-actions") {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PhoneAction(
+                                when {
+                                    model.p2p -> "Turn off torrents"
+                                    confirm -> "Confirm and enable torrents"
+                                    else -> "Enable torrents"
+                                },
+                                TvGlyph.LINK,
+                                enabled = !model.busy,
+                                primary = true
+                            ) {
+                                if (model.p2p || confirm) {
+                                    model.setPeerPlayback(!model.p2p)
+                                    confirm = false
+                                } else confirm = true
+                            }
+                            if (confirm) PhoneAction("Cancel", TvGlyph.CLOSE) { confirm = false }
+                        }
+                    }
+                }
+            }
+            if (returnToSources == null && section == SettingsSection.PLAYBACK) item("reset") {
+                Spacer(Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Heading("App Data", size = 18)
+                    Muted("Clear DASH data on this device and start setup again.", size = 13)
+                    PhoneAction("Reset DASH", TvGlyph.TRASH, enabled = !model.busy) {
+                        resetFailed = false
+                        confirmReset = true
+                    }
+                    if (resetFailed) Muted("Android couldn’t clear DASH data.")
+                }
+            }
+        }
+
+        if (confirmReset) {
+            ConfirmDashAction(
+                "Reset DASH?",
+                "This clears your sources, favorites, watch history, settings, and cache. Open DASH again to start setup.",
+                "Cancel",
+                "Reset DASH",
+                onDismiss = { confirmReset = false }
+            ) {
+                confirmReset = false
+                val manager = context.getSystemService(ActivityManager::class.java)
+                resetFailed = manager?.clearApplicationUserData() != true
+            }
+        }
+        if (status != null) {
+            SettingsFeedback(
+                status,
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = PhoneMargin)
+                    .padding(bottom = bottomPadding)
+            )
+        }
+    }
+}
+
+@Composable
+private fun PhoneUrlField(value: String, onValueChange: (String) -> Unit, label: String) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        label = { Text(label, fontSize = 12.sp) },
+        leadingIcon = { Glyph(TvGlyph.LINK, Fog, Modifier.size(18.dp)) },
+        shape = RoundedCornerShape(14.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = Slate,
+            unfocusedContainerColor = Slate,
+            focusedBorderColor = Porcelain.copy(alpha = 0.55f),
+            unfocusedBorderColor = Color.White.copy(alpha = 0.14f),
+            focusedLabelColor = Porcelain,
+            unfocusedLabelColor = Fog,
+            focusedTextColor = Porcelain,
+            unfocusedTextColor = Porcelain,
+            cursorColor = Porcelain
+        ),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Uri,
+            autoCorrectEnabled = false,
+            imeAction = ImeAction.Done
+        )
+    )
+}
+
+@Composable
+private fun SettingsFeedback(status: SettingsStatus, modifier: Modifier = Modifier) {
+    val tint = if (status.phase == StatusPhase.ERROR) MaterialTheme.colorScheme.error else Porcelain
+    Surface(
+        modifier.widthIn(max = 520.dp).fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+        shape = RoundedCornerShape(15.dp),
+        color = Slate,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+    ) {
+        Row(
+            Modifier.padding(horizontal = 15.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            when (status.phase) {
+                StatusPhase.WORKING -> CircularProgressIndicator(Modifier.size(18.dp), color = tint, strokeWidth = 2.dp)
+                StatusPhase.SUCCESS -> Glyph(TvGlyph.CHECK, tint, Modifier.size(19.dp))
+                StatusPhase.ERROR -> Glyph(TvGlyph.CLOSE, tint, Modifier.size(19.dp))
+            }
+            Text(
+                status.message,
+                color = if (status.phase == StatusPhase.ERROR) tint else Porcelain,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun GroupsScreen(model: AfterglowViewModel) {
+    val entries = remember(model.local) {
+        model.local.entries.groupingBy(FeedEntry::group).eachCount().entries.sortedBy { it.key }
+    }
+    val groups = model.local.playlist?.groups.orEmpty()
+    val bottomPadding = LocalBottomChromePadding.current
+    LazyColumn(
+        Modifier.fillMaxSize().background(Ink),
+        contentPadding = PaddingValues(start = PhoneMargin, top = 16.dp, end = PhoneMargin, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Column(Modifier.statusBarsPadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                PhoneAction("Done", TvGlyph.CHECK, primary = true) { model.showGroups(false) }
+                Heading("Classify playlist groups", size = 26)
+                Muted("Choose where each group appears. Changes save as you go.", size = 13)
+            }
+        }
+        model.settingsStatus?.takeIf { it.section == SettingsSection.IPTV && it.phase == StatusPhase.SUCCESS }
+            ?.let { status -> item("import-status") { SettingsFeedback(status) } }
+        model.notice?.let { item { Muted(it) } }
+        items(entries, key = { it.key }) { entry ->
+            val current = groups[entry.key] ?: Kind.LIVE
+            Surface(
+                Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = Slate,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+            ) {
+                Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column {
+                        Text(
+                            entry.key,
+                            color = Porcelain,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Muted("${entry.value} entries", size = 12)
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Kind.entries.forEach { kind ->
+                            PhoneAction(kind.label, kind.glyph, primary = current == kind) {
+                                if (!model.busy) model.classify(entry.key, kind)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
+    if (detail.showSources) {
+        SourcePicker(detail, model)
+        return
+    }
+    val title = detail.title
+    val favorite = model.favorites.any { it.key == title.key }
+    val seasons = remember(title.episodes) { title.episodes.groupBy(Episode::season) }
+    val seasonNumbers = remember(seasons) { seasons.keys.toList() }
+    var season by rememberSaveable(title.key) { mutableStateOf<Int?>(null) }
+    var expandDescription by rememberSaveable(title.key) { mutableStateOf(false) }
+    val activeSeason = when {
+        season == -1 && null in seasons -> null
+        season != null && season in seasons -> season
+        else -> seasons.keys.firstOrNull { it != null && it > 0 } ?: seasons.keys.firstOrNull()
+    }
+    val resume = model.continueWatching.firstOrNull { it.title.key == title.key }
+    val first = title.episodes.firstOrNull { (it.season ?: 1) > 0 } ?: title.episodes.firstOrNull()
+    val action = when {
+        resume != null -> "Resume"
+        title.kind == Kind.MOVIE -> "Choose a source"
+        first != null -> "Play first episode"
+        else -> null
+    }
+    val bottomPadding = LocalBottomChromePadding.current
+    val series = title.kind == Kind.SERIES
+
+    LazyColumn(
+        Modifier.fillMaxSize().background(BrowseBackground),
+        contentPadding = PaddingValues(bottom = bottomPadding)
+    ) {
+        item("overview") {
+            Box(Modifier.fillMaxWidth().height(340.dp)) {
+                PhoneSpotlightBackdrop(title, BrowseBackground)
+                PhoneIconAction(
+                    TvGlyph.BACK,
+                    "Back",
+                    Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = PhoneMargin, top = 12.dp),
+                    containerColor = Ink.copy(alpha = 0.62f),
+                    onClick = model::backFromDetails
+                )
+                Column(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .padding(horizontal = PhoneMargin, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SpotlightTitle(title, compact = true)
+                    SpotlightMetadata(title)
+                }
+            }
+        }
+        item("overview-body") {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = PhoneMargin),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (resume != null) {
+                        PhoneAction("Resume", TvGlyph.PLAY, primary = true) {
+                            model.resumePlayback(title, resume, fromBeginning = false)
+                        }
+                        PhoneAction("Start over", TvGlyph.RETRY) {
+                            model.resumePlayback(title, resume, fromBeginning = true)
+                        }
+                        PhoneAction("Sources", TvGlyph.GRID) {
+                            model.pickSources(resume.episode)
+                        }
+                    } else if (action != null) {
+                        PhoneAction(action, TvGlyph.PLAY, primary = true) {
+                            model.pickSources(first.takeIf { title.kind == Kind.SERIES })
+                        }
+                    }
+                    PhoneAction(
+                        if (favorite) "Favorited" else "Favorite",
+                        if (favorite) TvGlyph.CHECK else TvGlyph.ADD
+                    ) { model.toggleFavorite(title) }
+                }
+                if (title.description.isNotBlank()) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { expandDescription = !expandDescription },
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Muted(
+                            title.description,
+                            size = 14,
+                            maxLines = if (expandDescription) Int.MAX_VALUE else 4
+                        )
+                        if (title.description.length > 140) {
+                            Text(
+                                if (expandDescription) "Show less" else "Read more",
+                                color = Porcelain,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+                if (title.cast.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Starring", color = Porcelain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Muted(title.cast.take(5).joinToString(", "), size = 13)
+                    }
+                }
+            }
+        }
+
+        if (series) {
+            item("seasons-header") {
+                Spacer(Modifier.height(16.dp))
+                if (seasons.isEmpty()) {
+                    Column(Modifier.padding(horizontal = PhoneMargin, vertical = 8.dp)) {
+                        Heading("Episodes", size = 20)
+                        Muted(if (detail.loading) "Loading episodes…" else "This add-on hasn’t supplied episodes.")
+                    }
+                } else if (seasons.size == 1) {
+                    Heading(seasonLabel(activeSeason), Modifier.padding(horizontal = PhoneMargin, vertical = 6.dp), size = 20)
+                } else {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = PhoneMargin, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(seasonNumbers, key = { it ?: -1 }) { number ->
+                            PhoneAction(
+                                seasonLabel(number),
+                                TvGlyph.SERIES,
+                                primary = number == activeSeason
+                            ) { season = number ?: -1 }
+                        }
+                    }
+                }
+            }
+            val episodes = seasons[activeSeason].orEmpty()
+            items(episodes, key = Episode::id) { episode ->
+                Box(Modifier.padding(horizontal = PhoneMargin, vertical = 5.dp)) {
+                    EpisodeRow(title, episode, model.getResume(title, episode)) {
+                        model.pickSources(episode)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpisodeRow(title: Title, episode: Episode, resume: Resume?, open: () -> Unit) {
+    Surface(
+        onClick = open,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = Slate,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                Modifier
+                    .width(124.dp)
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(10.dp))
+            ) {
+                Prism(Modifier.matchParentSize())
+                Artwork(episode.thumbnail.ifBlank { title.backdrop }, title.allowHttp, Modifier.matchParentSize())
+                Box(Modifier.matchParentSize().background(EpisodeCardGradient))
+                if (resume != null && (resume.ended || resume.canResume)) {
+                    val fraction = when {
+                        resume.ended -> 1f
+                        resume.duration != null && resume.duration > 0 ->
+                            (resume.position.toDouble() / resume.duration).toFloat().coerceIn(0.04f, 1f)
+                        else -> 0f
+                    }
+                    if (fraction > 0f) {
+                        Box(
+                            Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .background(Color.White.copy(alpha = .24f))
+                        ) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(fraction)
+                                    .fillMaxHeight()
+                                    .background(if (resume.ended) Fog else Porcelain)
+                            )
+                        }
+                    }
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val label = episode.number?.let { "$it. ${episode.name}" } ?: episode.name
+                Text(
+                    label,
+                    color = Porcelain,
+                    fontSize = 14.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                when {
+                    resume == null -> Unit
+                    resume.ended -> Muted("Watched", size = 11, maxLines = 1)
+                    resume.canResume -> {
+                        val total = resume.duration?.takeIf { it > 0 }
+                        val remainingMin = total?.let { ((it - resume.position).coerceAtLeast(0L)) / 60_000L }
+                        val caption = if (remainingMin != null && remainingMin > 0) "${remainingMin}m left" else "Resume"
+                        Muted(caption, size = 11, maxLines = 1)
+                    }
+                }
+            }
+            Glyph(TvGlyph.PLAY, Porcelain, Modifier.size(18.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
+    val title = detail.title
+    val sourceId = detail.episode?.id ?: title.id
+    var inspectedSource by remember { mutableStateOf<Source?>(null) }
+    var selectedTab by remember(detail.episode?.id ?: detail.title.id) { mutableStateOf("All") }
+    val hasStreamAddon = model.addons.any { it.supports("stream", title.kind.stremioType(), sourceId) }
+    val bottomPadding = LocalBottomChromePadding.current
+
+    val streamAddonNames = remember(model.addons, title, sourceId) {
+        model.addons
+            .filter { it.enabled && it.supports("stream", title.kind.stremioType(), sourceId) }
+            .map { it.name }
+    }
+    val sourceProviders = remember(detail.sources) {
+        detail.sources.map { it.provider }.filter { it.isNotBlank() }.distinct()
+    }
+    val addonTabs = remember(streamAddonNames, sourceProviders) {
+        (streamAddonNames + sourceProviders).distinct()
+    }
+    val showTabs = addonTabs.size > 1
+    val currentTab = if (selectedTab == "All" || selectedTab in addonTabs) selectedTab else "All"
+    val filteredSources = remember(detail.sources, currentTab, showTabs) {
+        if (!showTabs || currentTab == "All") detail.sources
+        else detail.sources.filter { it.provider.equals(currentTab, ignoreCase = true) }
+    }
+
+    BoxWithConstraints(Modifier.fillMaxSize().background(Ink)) {
+        val columns = if (maxWidth >= 600.dp) 2 else 1
+        val chunked = remember(filteredSources, columns) { filteredSources.withIndex().chunked(columns) }
+        Box(Modifier.fillMaxWidth().height(230.dp)) { PhoneSpotlightBackdrop(title, Ink) }
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = PhoneMargin, top = 16.dp, end = PhoneMargin, bottom = bottomPadding),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item("source-header") {
+                Column(Modifier.statusBarsPadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    PhoneIconAction(
+                        TvGlyph.BACK,
+                        "Back",
+                        containerColor = Ink.copy(alpha = 0.62f),
+                        onClick = model::backFromDetails
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        SpotlightMetadata(title)
+                        Heading(title.name, size = 28)
+                    }
+                }
+            }
+            item("source-heading") {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Heading(detail.episode?.name?.let { "Sources for $it" } ?: "Choose a source", size = 19)
+                    if (detail.findingSources) {
+                        Row(
+                            Modifier.padding(top = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            LoadingIndicator(detail.sourceProgress, Modifier.size(16.dp))
+                            Muted(if (detail.sources.isEmpty()) "Finding streams…" else "Looking for more sources…", size = 13)
+                        }
+                    } else if (detail.sources.isEmpty()) {
+                        Muted(
+                            detail.error ?: when {
+                                title.iptv -> "This playlist entry is no longer available."
+                                hasStreamAddon -> "Your streaming add-ons returned no playable streams for this title."
+                                else -> "Add a compatible stream add-on to play this title."
+                            }
+                        )
+                        if (!title.iptv && !hasStreamAddon) {
+                            Muted("Cinemeta supplies title information. A torrent source appears here when a stream add-on offers one.")
+                        }
+                    } else {
+                        detail.error?.let { Muted(it) }
+                    }
+                }
+            }
+            if (showTabs) {
+                item("source-tabs") {
+                    val tabs = listOf("All") + addonTabs
+                    LazyRow(
+                        Modifier.padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(tabs, key = { it }) { tabName ->
+                            val isSelected = currentTab == tabName
+                            val count = if (tabName == "All") detail.sources.size
+                            else detail.sources.count { it.provider.equals(tabName, ignoreCase = true) }
+                            Surface(
+                                onClick = { selectedTab = tabName },
+                                shape = RoundedCornerShape(18.dp),
+                                color = if (isSelected) Porcelain else Slate,
+                                border = if (isSelected) null else BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+                            ) {
+                                Row(
+                                    Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        tabName,
+                                        color = if (isSelected) Ink else Porcelain,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (count > 0 || !detail.findingSources) {
+                                        Box(
+                                            Modifier.background(
+                                                if (isSelected) Ink.copy(alpha = 0.12f) else Porcelain.copy(alpha = 0.14f),
+                                                RoundedCornerShape(6.dp)
+                                            ).padding(horizontal = 5.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                "$count",
+                                                color = if (isSelected) Ink else Porcelain,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (showTabs && filteredSources.isEmpty() && detail.sources.isNotEmpty()) {
+                item("source-tab-empty") { Muted("No sources available from $currentTab.") }
+            }
+            items(
+                chunked,
+                key = { row ->
+                    currentTab + "_" + row.first().value.provider + "_" + row.first().value.label + "_" + row.first().index
+                }
+            ) { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    for ((_, source) in row) {
+                        Box(Modifier.weight(1f)) {
+                            SourceCard(
+                                source = source,
+                                p2p = model.p2p,
+                                matchesQuality = sourceQuality(source)?.equals(model.defaultQuality, ignoreCase = true) == true,
+                                onInspect = { inspectedSource = source },
+                                onClick = { model.selectSource(source) }
+                            )
+                        }
+                    }
+                    val remainder = columns - row.size
+                    if (remainder > 0) repeat(remainder) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+            if (!detail.findingSources && detail.sources.isEmpty()) item("retry") {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (!title.iptv) {
+                        PhoneAction("Add-ons", TvGlyph.LINK, primary = !hasStreamAddon) {
+                            model.openSourceSetup(SettingsSection.ADDONS)
+                        }
+                    }
+                    PhoneAction("Try again", TvGlyph.RETRY, primary = title.iptv || hasStreamAddon) {
+                        model.pickSources(detail.episode, force = true)
+                    }
+                }
+            }
+        }
+        inspectedSource?.let { src ->
+            SourceDetails(src, onPlay = { model.selectSource(src) }) { inspectedSource = null }
+        }
+    }
+}
+
+@Composable
+private fun SourceCard(
+    source: Source,
+    p2p: Boolean,
+    matchesQuality: Boolean,
+    onInspect: () -> Unit,
+    onClick: () -> Unit
+) {
+    val transport = if (source.url != null) "Direct" else if (p2p) "Torrent" else "Torrent off"
+    val disabledTorrent = source.url == null && !p2p
+    val description = source.description.trim()
+    val shape = RoundedCornerShape(14.dp)
+
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Slate, shape)
+            .border(1.dp, Color.White.copy(alpha = 0.08f), shape)
+            .combinedClickable(
+                role = Role.Button,
+                onLongClick = onInspect,
+                onLongClickLabel = "Source details",
+                onClick = onClick
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SourceHealthDot(source, inverted = false)
+                    Box(
+                        Modifier.background(Porcelain.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(transport, color = Porcelain, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                    if (matchesQuality) {
+                        Box(
+                            Modifier.background(Glacier.copy(alpha = 0.18f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text("Preferred", color = Glacier, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Text(
+                        source.provider,
+                        color = Fog,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Info",
+                        color = Fog,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onInspect)
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                    )
+                    Glyph(
+                        if (disabledTorrent) TvGlyph.SETTINGS else TvGlyph.PLAY,
+                        Porcelain,
+                        Modifier.size(16.dp)
+                    )
+                }
+            }
+            Text(
+                source.label,
+                color = Porcelain,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (description.isNotBlank()) {
+                Text(
+                    description,
+                    color = Fog,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}

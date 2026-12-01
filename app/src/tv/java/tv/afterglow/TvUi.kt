@@ -91,39 +91,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-internal val Ink = Color(0xFF000000)
-internal val Slate = Color(0xFF1A1C20)
-internal val Fog = Color(0xFFA8B0BC)
-internal val Porcelain = Color(0xFFF6F7FA)
-internal val Glacier = Color(0xFFB9EBFF)
 internal val Rail = 44.dp
-
-private val Inter = FontFamily(
-    Font(R.font.inter_regular, FontWeight.Normal),
-    Font(R.font.inter_medium, FontWeight.Medium),
-    Font(R.font.inter_semibold, FontWeight.SemiBold),
-    Font(R.font.inter_bold, FontWeight.Bold)
-)
-
-private val InterTypography = Typography().run {
-    copy(
-        displayLarge = displayLarge.copy(fontFamily = Inter),
-        displayMedium = displayMedium.copy(fontFamily = Inter),
-        displaySmall = displaySmall.copy(fontFamily = Inter),
-        headlineLarge = headlineLarge.copy(fontFamily = Inter),
-        headlineMedium = headlineMedium.copy(fontFamily = Inter),
-        headlineSmall = headlineSmall.copy(fontFamily = Inter),
-        titleLarge = titleLarge.copy(fontFamily = Inter),
-        titleMedium = titleMedium.copy(fontFamily = Inter),
-        titleSmall = titleSmall.copy(fontFamily = Inter),
-        bodyLarge = bodyLarge.copy(fontFamily = Inter),
-        bodyMedium = bodyMedium.copy(fontFamily = Inter),
-        bodySmall = bodySmall.copy(fontFamily = Inter),
-        labelLarge = labelLarge.copy(fontFamily = Inter),
-        labelMedium = labelMedium.copy(fontFamily = Inter),
-        labelSmall = labelSmall.copy(fontFamily = Inter),
-    )
-}
 
 class MainActivity : ComponentActivity() {
     private val model: AfterglowViewModel by viewModels()
@@ -141,12 +109,7 @@ class MainActivity : ComponentActivity() {
             }
         })
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(
-                background = Ink, surface = Slate, onSurface = Porcelain, primary = Porcelain,
-                onBackground = Porcelain, onPrimary = Ink, onSurfaceVariant = Fog, outline = Fog
-            ), typography = InterTypography) {
-                ProvideTextStyle(InterTypography.bodyLarge.copy(letterSpacing = 0.sp)) { TvApp(model) }
-            }
+            DashTheme { TvApp(model) }
         }
     }
 }
@@ -288,108 +251,6 @@ internal fun Action(
         ) {
             Glyph(icon, tint, Modifier.size(17.dp))
             Text(text, color = tint, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, lineHeight = 18.sp)
-        }
-    }
-}
-
-@Composable
-internal fun LoadingIndicator(progress: Float?, modifier: Modifier = Modifier) {
-    if (progress == null) {
-        CircularProgressIndicator(
-            modifier,
-            color = Color.White,
-            trackColor = Color.White.copy(alpha = 0.20f),
-            strokeWidth = 2.5.dp
-        )
-    } else {
-        val fraction = progress.coerceIn(0f, 1f)
-        CircularProgressIndicator(
-            progress = { fraction },
-            modifier = modifier.semantics { progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f) },
-            color = Color.White,
-            trackColor = Color.White.copy(alpha = 0.20f),
-            strokeWidth = 2.5.dp
-        )
-    }
-}
-
-@Composable
-internal fun Heading(text: String, modifier: Modifier = Modifier, size: Int = 24) {
-    Text(text, modifier.semantics { heading() }, color = Porcelain, fontSize = size.sp,
-        lineHeight = (size + 5).sp, fontWeight = FontWeight.SemiBold)
-}
-
-@Composable
-internal fun Muted(text: String, modifier: Modifier = Modifier, size: Int = 14, maxLines: Int = Int.MAX_VALUE) {
-    Text(text, modifier, color = Fog, fontSize = size.sp, lineHeight = (size + 5).sp, maxLines = maxLines,
-        overflow = TextOverflow.Ellipsis)
-}
-
-@Composable
-internal fun Artwork(url: String, allowHttp: Boolean, modifier: Modifier = Modifier,
-                     scale: ContentScale = ContentScale.Crop, alignment: Alignment = Alignment.Center,
-                     colorFilter: ColorFilter? = null, onLoaded: (() -> Unit)? = null) {
-    val context = LocalContext.current
-    val safe = remember(url, allowHttp) { url.httpUrl()?.takeIf { allowHttp || it.isHttps } }
-    val loader = remember(context, allowHttp) { ArtworkLoaders.get(context, allowHttp) }
-    if (safe != null) AsyncImage(
-        remember(safe) { ImageRequest.Builder(context).data(safe.toString()).crossfade(true).build() },
-        contentDescription = null, imageLoader = loader, contentScale = scale, alignment = alignment,
-        modifier = modifier, colorFilter = colorFilter, onSuccess = { onLoaded?.invoke() }
-    )
-}
-
-private object ArtworkLoaders {
-    private val loaders = mutableMapOf<Boolean, ImageLoader>()
-    private var sharedDiskCache: DiskCache? = null
-    private var sharedMemoryCache: MemoryCache? = null
-
-    private fun diskCache(app: Context): DiskCache = sharedDiskCache ?: DiskCache.Builder()
-        .directory(app.cacheDir.resolve("image_cache"))
-        .maxSizeBytes(64L * 1024 * 1024)
-        .build().also { sharedDiskCache = it }
-
-    private fun memoryCache(app: Context): MemoryCache = sharedMemoryCache ?: MemoryCache.Builder(app)
-        .maxSizePercent(0.20)
-        .build().also { sharedMemoryCache = it }
-
-    fun get(context: Context, http: Boolean): ImageLoader = synchronized(this) {
-        loaders.getOrPut(http) {
-            val app = context.applicationContext
-            ImageLoader.Builder(app)
-                .okHttpClient { Network.client(http) }
-                .diskCache { diskCache(app) }
-                .memoryCache { memoryCache(app) }
-                .crossfade(true)
-                .build()
-        }
-    }
-}
-
-private val PrismBackgroundColors = listOf(Ink, Color(0xFF101216), Color(0xFF17202C))
-
-@Composable
-internal fun Prism(modifier: Modifier = Modifier, accent: Color = Glacier) {
-    val bandPath = remember { Path() }
-    Canvas(modifier) {
-        val w = size.width
-        val h = size.height
-        drawRect(Brush.linearGradient(PrismBackgroundColors,
-            start = Offset.Zero, end = Offset(w * .92f, h * .76f)))
-        for (index in 0..3) {
-            val x = w * (.39f + index * .155f)
-            val tip = x + w * .32f
-            bandPath.rewind()
-            bandPath.moveTo(x - w * .11f, h)
-            bandPath.lineTo(x + w * .03f, 0f)
-            bandPath.lineTo(tip, 0f)
-            bandPath.lineTo(tip - w * .22f, h)
-            bandPath.close()
-            drawPath(bandPath, Brush.linearGradient(
-                listOf(accent.copy(alpha = .03f), accent.copy(alpha = .22f - index * .03f), Ink.copy(alpha = .22f)),
-                start = Offset(x, h * .89f), end = Offset(tip, h * .19f)
-            ))
-            drawLine(accent.copy(alpha = .22f), Offset(x - w * .11f, h), Offset(x + w * .03f, 0f), 1.1.dp.toPx())
         }
     }
 }
@@ -813,14 +674,6 @@ private fun Navigation(
                 IconAction(TvGlyph.CLOSE, "Close playback", "nav/close-player", onClick = model::exitPlayback)
             }
         }
-    }
-}
-
-@Composable
-internal fun Brand() {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-        Image(painterResource(R.drawable.dash_mark), contentDescription = null, modifier = Modifier.size(29.dp))
-        Text("DASH", color = Porcelain, fontSize = 19.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
     }
 }
 
