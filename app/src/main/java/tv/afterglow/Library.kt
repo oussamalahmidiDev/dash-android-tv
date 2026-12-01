@@ -11,6 +11,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import java.util.concurrent.ConcurrentHashMap
 
 @Serializable
 internal data class LocalLibrary(
@@ -18,9 +19,10 @@ internal data class LocalLibrary(
     val guide: List<Program> = emptyList()
 ) {
     val titles by lazy { playlist?.let { playlistTitles(it, entries) }.orEmpty() }
+    val liveTitles by lazy { titles.filter { it.kind == Kind.LIVE } }
     val entryIndex by lazy { entries.associateBy(FeedEntry::id) }
     val schedule by lazy { guide.groupBy(Program::channel) }
-    val channelIndex by lazy { titles.asSequence().filter { it.kind == Kind.LIVE }.associateBy(Title::id) }
+    val channelIndex by lazy { liveTitles.associateBy(Title::id) }
 }
 
 internal data class SavedLibrary(
@@ -56,6 +58,7 @@ internal class Library(context: Context) {
             store.load("guide") ?: emptyList())
         // Build large indexes on the IO dispatcher before publishing the library.
         local.titles
+        local.liveTitles
         local.entryIndex
         local.schedule
         local.channelIndex
@@ -103,8 +106,10 @@ internal class Library(context: Context) {
         val actual = source.copy(url = url.toString())
         val local = LocalLibrary(actual, entries, guide)
         local.titles
+        local.liveTitles
         local.entryIndex
         local.schedule
+        local.channelIndex
         store.change("playlist" to json.encodeToString(actual), "entries" to json.encodeToString(entries),
             "guide" to json.encodeToString(guide))
         local
@@ -123,8 +128,10 @@ internal class Library(context: Context) {
     private suspend fun savePlaylist(local: LocalLibrary, updated: Playlist): LocalLibrary {
         val result = local.copy(playlist = updated)
         result.titles
+        result.liveTitles
         result.entryIndex
         result.schedule
+        result.channelIndex
         store.change("playlist" to json.encodeToString(updated))
         return result
     }
@@ -197,7 +204,10 @@ internal class Library(context: Context) {
             episodes = (title.episodes + metas.flatMap(Title::episodes)).groupBy(Episode::id).values
                 .map { versions ->
                     val original = versions.first()
-                    original.copy(thumbnail = versions.firstNotNullOfOrNull { it.thumbnail.takeIf(String::isNotBlank) }.orEmpty())
+                    original.copy(
+                        thumbnail = versions.firstNotNullOfOrNull { it.thumbnail.takeIf(String::isNotBlank) }.orEmpty(),
+                        year = versions.firstNotNullOfOrNull { it.year.takeIf(String::isNotBlank) }.orEmpty()
+                    )
                 }
                 .sortedWith(compareBy({ it.season ?: Int.MAX_VALUE }, { it.number ?: Int.MAX_VALUE }))
         )
@@ -211,7 +221,7 @@ internal class Library(context: Context) {
     suspend fun saveSubtitleFontSize(sizeSp: Int) = io { store.change("subtitle-font-size" to json.encodeToString(sizeSp)) }
     suspend fun saveSubtitleBgAlpha(alpha: Float) = io { store.change("subtitle-bg-alpha" to json.encodeToString(alpha)) }
 
-    private val sourcesCache = mutableMapOf<String, Pair<Long, List<Source>>>()
+    private val sourcesCache = ConcurrentHashMap<String, Pair<Long, List<Source>>>()
 
     fun getCachedSources(title: Title, episode: Episode?): List<Source>? {
         val key = playbackKey(title, episode)

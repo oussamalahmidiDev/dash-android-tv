@@ -43,7 +43,7 @@ internal data class Title(
 @Serializable
 internal data class Episode(
     val id: String, val name: String, val season: Int? = null, val number: Int? = null,
-    val thumbnail: String = ""
+    val thumbnail: String = "", val year: String = ""
 )
 
 @Serializable
@@ -124,9 +124,12 @@ internal fun Kind.stremioType() = if (this == Kind.SERIES) "series" else "movie"
 internal fun kindFor(type: String) = when (type) { "movie" -> Kind.MOVIE; "series" -> Kind.SERIES; else -> null }
 
 private val HEX_CHARS = "0123456789abcdef".toCharArray()
+private val sha256Digest = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
 
 internal fun digest(value: String): String {
-    val hash = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
+    val md = sha256Digest.get() ?: MessageDigest.getInstance("SHA-256")
+    md.reset()
+    val hash = md.digest(value.toByteArray())
     val chars = CharArray(32)
     for (i in 0 until 16) {
         val b = hash[i].toInt() and 0xFF

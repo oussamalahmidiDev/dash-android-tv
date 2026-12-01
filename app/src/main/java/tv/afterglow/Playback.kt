@@ -433,19 +433,25 @@ private fun Video(
         if (idx >= 0) episodes.getOrNull(idx + 1) else null
     }
     val hasMultipleLiveChannels = remember(live, model.local) {
-        live && model.local.titles.count { it.kind == Kind.LIVE } > 1
+        live && model.local.liveTitles.size > 1
     }
     val player = remember(prepared) {
         makePlayer(context, prepared, initialPosition.takeUnless { live } ?: C.TIME_UNSET, model.audioPassthrough)
     }
     var videoSize by remember(player) { mutableStateOf(VideoSize.UNKNOWN) }
-    val quality = when {
-        videoSize.width >= 3700 || videoSize.height >= 2100 -> "4K"
-        videoSize.width >= 2500 || videoSize.height >= 1400 -> "1440p"
-        videoSize.width >= 1850 || videoSize.height >= 1000 -> "1080p"
-        videoSize.width >= 1200 || videoSize.height >= 680 -> "720p"
-        videoSize.height > 0 -> "${videoSize.height}p"
-        else -> sourceQuality(activeSource)
+    val quality = remember(videoSize, activeSource) {
+        when {
+            videoSize.width >= 3700 || videoSize.height >= 2100 -> "4K"
+            videoSize.width >= 2500 || videoSize.height >= 1400 -> "1440p"
+            videoSize.width >= 1850 || videoSize.height >= 1000 -> "1080p"
+            videoSize.width >= 1200 || videoSize.height >= 680 -> "720p"
+            videoSize.height > 0 -> "${videoSize.height}p"
+            else -> sourceQuality(activeSource)
+        }
+    }
+    val playbackYear = remember(request.title, request.episode) { playbackYear(request) }
+    val subtitleParts = remember(playbackYear, quality) {
+        listOfNotNull(playbackYear, quality?.takeIf(String::isNotBlank))
     }
     var playing by remember { mutableStateOf(false) }
     var playRequested by remember(player) { mutableStateOf(player.playWhenReady) }
@@ -990,14 +996,7 @@ private fun Video(
                     Modifier.align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .fillMaxHeight(0.46f)
-                        .background(
-                            Brush.verticalGradient(
-                                0f to Color.Transparent,
-                                0.35f to Color.Black.copy(alpha = 0.50f),
-                                0.72f to Color.Black.copy(alpha = 0.85f),
-                                1f to Color.Black.copy(alpha = 0.96f)
-                            )
-                        )
+                        .background(VideoOverlayGradient)
                 )
                 Box(Modifier.align(Alignment.TopStart).padding(start = Rail, top = 27.dp)) {
                     IconAction(TvGlyph.CLOSE,
@@ -1027,10 +1026,6 @@ private fun Video(
                         .padding(start = Rail, end = Rail, top = 24.dp, bottom = 27.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    val subtitleParts = buildList {
-                        request.title.year.takeIf(String::isNotBlank)?.let(::add)
-                        quality?.takeIf(String::isNotBlank)?.let(::add)
-                    }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         if (live) {
                             val onNow = remember(request.title, position / 30_000L) { model.currentLiveProgram(request.title) }
@@ -1157,38 +1152,13 @@ private fun Video(
                                     }
                                 }
                                 if (!live && nextEpisode != null) {
-                                    RemoteButton(
+                                    ExpandingIconAction(
+                                        icon = TvGlyph.SKIP_NEXT,
+                                        label = "Next episode",
                                         id = "video/next-episode",
-                                        modifier = Modifier
-                                            .widthIn(min = 44.dp)
-                                            .height(44.dp)
-                                            .semantics { contentDescription = "Next episode: ${nextEpisode.name}" },
-                                        radius = 22,
-                                        onClick = { model.openEpisodeSources(request.title, nextEpisode) }
-                                    ) { focused ->
-                                        val tint = if (focused) Ink else Porcelain
-                                        Row(
-                                            Modifier
-                                                .height(44.dp)
-                                                .widthIn(min = 44.dp)
-                                                .animateContentSize(tween(150))
-                                                .background(if (focused) Porcelain else Slate)
-                                                .padding(horizontal = if (focused) 15.dp else 10.5.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.Center
-                                        ) {
-                                            Glyph(TvGlyph.SKIP_NEXT, tint, Modifier.size(23.dp))
-                                            if (focused) {
-                                                Spacer(Modifier.width(7.dp))
-                                                Text(
-                                                    "Next episode",
-                                                    color = tint,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1
-                                                )
-                                            }
-                                        }
+                                        description = "Next episode: ${nextEpisode.name}"
+                                    ) {
+                                        model.openEpisodeSources(request.title, nextEpisode)
                                     }
                                 }
                                 if (!live) {
@@ -1708,6 +1678,40 @@ private fun playbackTitle(request: PlayRequest): String {
     return listOf(number, episode.name).filter(String::isNotBlank).joinToString("  ·  ")
 }
 
+/** Returns the movie year or the active season's release year without a multi-year series range. */
+internal fun playbackYear(request: PlayRequest): String? {
+    val episode = request.episode ?: return request.title.year.trim().takeIf(String::isNotEmpty)
+    val seasonYear = episode.season?.takeIf { it > 0 }?.let { seasonNumber ->
+        request.title.episodes
+            .asSequence()
+            .filter { it.season == seasonNumber && it.year.isNotBlank() }
+            .sortedBy { it.number ?: Int.MAX_VALUE }
+            .firstOrNull()?.year
+    }
+    val episodeYear = episode.year.takeIf(String::isNotBlank)
+        ?: request.title.episodes.firstOrNull { it.id == episode.id && it.year.isNotBlank() }?.year
+    val resolved = if (episode.season == null || episode.season == 0) {
+        episodeYear ?: seasonYear
+    } else {
+        seasonYear ?: episodeYear
+    }
+    if (!resolved.isNullOrBlank()) return resolved
+    val titleYear = request.title.year.trim()
+    if (titleYear.isEmpty()) return null
+    return titleYear.takeUnless { '-' in it || '–' in it || '—' in it }
+}
+
+private val VideoOverlayGradient = Brush.verticalGradient(
+    0f to Color.Transparent,
+    0.35f to Color.Black.copy(alpha = 0.50f),
+    0.72f to Color.Black.copy(alpha = 0.85f),
+    1f to Color.Black.copy(alpha = 0.96f)
+)
+
+private val MiniPlayerGradient = Brush.verticalGradient(
+    listOf(Color.Transparent, Color.Black.copy(alpha = .88f))
+)
+
 @Composable
 private fun BoxScope.MiniPlayerControls(title: String, failed: Boolean, expand: () -> Unit, close: () -> Unit) {
     Row(Modifier.align(Alignment.TopEnd).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1715,7 +1719,7 @@ private fun BoxScope.MiniPlayerControls(title: String, failed: Boolean, expand: 
         IconAction(TvGlyph.CLOSE, "Close mini-player", "mini/close", onClick = close)
     }
     Column(Modifier.align(Alignment.BottomStart).fillMaxWidth()
-        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .88f))))
+        .background(MiniPlayerGradient)
         .padding(start = 12.dp, end = 12.dp, top = 17.dp, bottom = 10.dp)) {
         Text(title, color = Porcelain, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1780,6 +1784,8 @@ private class PcmPreferredAudioSink(
     private val context: Context,
     private val delegate: AudioSink
 ) : AudioSink by delegate {
+    private val formatSupportCache = HashMap<String, Boolean>()
+
     private fun allowCompressedSink(format: Format): Boolean {
         val mime = format.sampleMimeType
         val isRawOrUnknown = mime == null || mime == MimeTypes.AUDIO_RAW
@@ -1788,21 +1794,24 @@ private class PcmPreferredAudioSink(
 
         val channels = if (format.channelCount != Format.NO_VALUE) format.channelCount else 2
         val sampleRate = if (format.sampleRate != Format.NO_VALUE) format.sampleRate else 48_000
-        val pcmSupported = delegate.supportsFormat(Util.getPcmFormat(C.ENCODING_PCM_16BIT, channels, sampleRate))
-        val hasDecoder = if (!pcmSupported) false else try {
-            MediaCodecUtil.getDecoderInfosSoftMatch(MediaCodecSelector.DEFAULT, format, false, false)
-                .any { info ->
-                    try { info.isFormatSupported(context, format) } catch (_: Exception) { false }
-                }
-        } catch (_: Exception) {
-            false
+        val key = "$mime:$channels:$sampleRate"
+        return formatSupportCache.getOrPut(key) {
+            val pcmSupported = delegate.supportsFormat(Util.getPcmFormat(C.ENCODING_PCM_16BIT, channels, sampleRate))
+            val hasDecoder = if (!pcmSupported) false else try {
+                MediaCodecUtil.getDecoderInfosSoftMatch(MediaCodecSelector.DEFAULT, format, false, false)
+                    .any { info ->
+                        try { info.isFormatSupported(context, format) } catch (_: Exception) { false }
+                    }
+            } catch (_: Exception) {
+                false
+            }
+            shouldAllowAudioPassthrough(
+                isRawOrUnknown = false,
+                delegateSupportsCompressed = true,
+                delegateSupportsPcm = pcmSupported,
+                hasMediaCodecDecoder = hasDecoder
+            )
         }
-        return shouldAllowAudioPassthrough(
-            isRawOrUnknown = false,
-            delegateSupportsCompressed = true,
-            delegateSupportsPcm = pcmSupported,
-            hasMediaCodecDecoder = hasDecoder
-        )
     }
 
     override fun supportsFormat(format: Format): Boolean =
@@ -2123,11 +2132,13 @@ private fun parseTimestamp(hours: String?, minutes: String, seconds: String, mil
 
 internal fun activeSubtitleText(cues: List<SubtitleCue>, targetMs: Long): String? {
     if (cues.isEmpty()) return null
-    val active = cues.asSequence()
-        .filter { targetMs in it.startMs..it.endMs }
-        .map(SubtitleCue::text)
-        .distinct()
-        .toList()
+    val active = mutableListOf<String>()
+    for (cue in cues) {
+        if (cue.startMs > targetMs) break
+        if (targetMs <= cue.endMs && cue.text !in active) {
+            active.add(cue.text)
+        }
+    }
     return if (active.isEmpty()) null else active.joinToString("\n")
 }
 

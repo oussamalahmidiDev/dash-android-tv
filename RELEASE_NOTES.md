@@ -1,3 +1,17 @@
+# DASH 2.0.16 — Performance & Smoothness Optimization
+
+DASH 2.0.16 delivers major performance optimizations, elimination of UI micro-stutters during D-pad navigation, accelerated subtitle parsing, and thread-safe source caching.
+
+## ⚡ Performance & Smoothness
+- **Accelerated Subtitle Search:** Optimized active subtitle cue matching with early termination on sorted cues, reducing full-movie scanning overhead from $O(N)$ to $O(K)$ every 400ms.
+- **Instant Live TV Switching:** Pre-indexes live titles on a background worker thread, eliminating Main-thread list scans across large IPTV playlists when switching channels or opening the Live tab.
+- **Recomposition & GC Optimization:** Hoisted and remembered static gradients, shapes, and episode metadata across browse shelves, player overlays, and remote buttons to eliminate per-frame allocations during scrolling.
+- **Audio Decoder Check Caching:** Cached audio sink decoder capabilities to prevent redundant IPC calls to Android's media server during playback.
+- **Thread-Safe Source Caching:** Converted stream cache to a concurrent map to ensure thread safety across parallel add-on queries.
+- **Search Resource Cleanup:** Automatically cancels active search network queries upon navigating away to free up CPU and bandwidth.
+
+---
+
 # DASH 2.0.15 — Floating Pill Navigation, Modern Player Icons & Focus Polish
 
 DASH 2.0.15 introduces a floating pill navigation bar, modernizes the player iconography, and polishes D-pad focus behavior across playback and browsing.

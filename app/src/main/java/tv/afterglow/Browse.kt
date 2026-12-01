@@ -48,6 +48,13 @@ internal val BrowseBackground = Color(0xFF000000)
 internal val BrowseRail = 30.dp
 private val CardBorder = Color(0xFF747474).copy(alpha = .52f)
 private val VideoKinds = listOf(Kind.SERIES, Kind.MOVIE)
+private val CardGradient = Brush.verticalGradient(
+    0f to Color.Black.copy(alpha = .32f), .30f to Color.Transparent,
+    .58f to Color.Transparent, 1f to Color.Black.copy(alpha = .9f)
+)
+private val RankGradient = Brush.verticalGradient(
+    listOf(Color.White, Color.White, Color.White.copy(alpha = .42f))
+)
 
 internal fun continueCatalog(kind: Kind?) = "continue/${kind?.name ?: "all"}"
 
@@ -98,7 +105,7 @@ internal fun filterTitlesByCategory(shelves: List<Shelf>, category: String): Lis
 
 @Composable
 internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind: Kind?) {
-    val available = shelves.filter { kind == null || it.kind == kind }
+    val available = remember(shelves, kind) { shelves.filter { kind == null || it.kind == kind } }
     val categories = remember(available, kind) {
         if (kind == null) emptyList() else extractBrowseCategories(available)
     }
@@ -117,13 +124,17 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
         }
     }
     val featured = remember(available, kind) { featuredTitles(available, kind) }
-    val progress = model.continueWatching.filter { kind == null || it.title.kind == kind }
-    val favorites = model.favorites.filter { it.kind in VideoKinds && (kind == null || kind == it.kind) }
+    val progress = remember(model.continueWatching, kind) {
+        model.continueWatching.filter { kind == null || it.title.kind == kind }
+    }
+    val favorites = remember(model.favorites, kind) {
+        model.favorites.filter { it.kind in VideoKinds && (kind == null || kind == it.kind) }
+    }
     val favoriteChannels = remember(kind, model.favorites, model.local) {
         if (kind != null) emptyList()
         else {
             val keys = model.favorites.asSequence().filter { it.kind == Kind.LIVE }.map(Title::key).toSet()
-            model.local.titles.filter { it.kind == Kind.LIVE && it.key in keys }
+            model.local.liveTitles.filter { it.key in keys }
         }
     }
     var removal by remember { mutableStateOf<String?>(null) }
@@ -399,9 +410,8 @@ internal fun PortraitCard(
         focusIcon = TvGlyph.NEXT, favorite = favorite, modifier = modifier) {
         if (rank != null) {
             Text(rank.toString(), Modifier.align(Alignment.TopStart).padding(start = 10.dp, top = 5.dp),
-                style = LocalTextStyle.current.merge(TextStyle(
-                    brush = Brush.verticalGradient(listOf(Color.White, Color.White, Color.White.copy(alpha = .42f)))
-                )), fontSize = 39.sp, lineHeight = 47.sp, fontWeight = FontWeight.Bold)
+                style = LocalTextStyle.current.merge(TextStyle(brush = RankGradient)),
+                fontSize = 39.sp, lineHeight = 47.sp, fontWeight = FontWeight.Bold)
         }
         Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 8.dp, vertical = 11.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -518,10 +528,7 @@ private fun ArtworkCard(
                 if (title.kind == Kind.LIVE) Modifier.align(Alignment.TopCenter).padding(8.dp).fillMaxSize(.63f)
                 else Modifier.fillMaxSize(),
                 if (title.kind == Kind.LIVE) ContentScale.Fit else ContentScale.Crop)
-            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
-                0f to Color.Black.copy(alpha = .32f), .30f to Color.Transparent,
-                .58f to Color.Transparent, 1f to Color.Black.copy(alpha = .9f)
-            )))
+            Box(Modifier.fillMaxSize().background(CardGradient))
             content()
             val badge = if (favorite?.isFavorite == true) TvGlyph.STAR_FILLED else focusIcon.takeIf { focused }
             if (badge != null) {

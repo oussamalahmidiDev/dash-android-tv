@@ -13,8 +13,8 @@ android {
         applicationId = "tv.afterglow"
         minSdk = 26
         targetSdk = 36
-        versionCode = 29
-        versionName = "2.0.15"
+        versionCode = 30
+        versionName = "2.0.16"
     }
     buildFeatures { compose = true }
     compileOptions {

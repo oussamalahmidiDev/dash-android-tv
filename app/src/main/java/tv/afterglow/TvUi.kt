@@ -200,7 +200,7 @@ internal fun RemoteButton(
     var focused by remember { mutableStateOf(false) }
     var keyPressStartedHere by remember { mutableStateOf(false) }
     val lift by animateFloatAsState(if (focused) 1f else 0f, tween(155), label = "remote focus")
-    val shape = RoundedCornerShape(radius.dp)
+    val shape = remember(radius) { RoundedCornerShape(radius.dp) }
     val shouldAutoFocus = enabled && area != null && !area.settled && isEntryTarget
     LaunchedEffect(area, id, shouldAutoFocus) {
         if (shouldAutoFocus) {
@@ -366,13 +366,15 @@ private object ArtworkLoaders {
     }
 }
 
+private val PrismBackgroundColors = listOf(Ink, Color(0xFF101216), Color(0xFF17202C))
+
 @Composable
 internal fun Prism(modifier: Modifier = Modifier, accent: Color = Glacier) {
     val bandPath = remember { Path() }
     Canvas(modifier) {
         val w = size.width
         val h = size.height
-        drawRect(Brush.linearGradient(listOf(Ink, Color(0xFF101216), Color(0xFF17202C)),
+        drawRect(Brush.linearGradient(PrismBackgroundColors,
             start = Offset.Zero, end = Offset(w * .92f, h * .76f)))
         for (index in 0..3) {
             val x = w * (.39f + index * .155f)
@@ -587,6 +589,14 @@ private fun NavPillButton(
     }
 }
 
+private val NavigationBarGradient = Brush.verticalGradient(
+    listOf(
+        BrowseBackground.copy(alpha = 0.88f),
+        BrowseBackground.copy(alpha = 0.44f),
+        Color.Transparent
+    )
+)
+
 @Composable
 private fun Navigation(
     model: AfterglowViewModel, modifier: Modifier, expandPlayer: (() -> Unit)?, enter: (Tab) -> Unit
@@ -648,15 +658,7 @@ private fun Navigation(
 
     BoxWithConstraints(
         modifier.fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        BrowseBackground.copy(alpha = 0.88f),
-                        BrowseBackground.copy(alpha = 0.44f),
-                        Color.Transparent
-                    )
-                )
-            )
+            .background(NavigationBarGradient)
             .padding(horizontal = BrowseRail, vertical = 14.dp)
             .focusGroup()
     ) {

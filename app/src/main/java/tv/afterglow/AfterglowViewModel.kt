@@ -214,6 +214,7 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     fun go(next: Tab) {
         detailsJob?.cancel()
         sourceJob?.cancel()
+        searchJob?.cancel()
         tab = next
         catalog = null
         details = null
@@ -517,7 +518,8 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
                     withContext(Dispatchers.Main) {
                         completed++
                         details = details?.let {
-                            it.copy(sources = it.sources + batch, sourceProgress = completed.toFloat() / total)
+                            val combined = (it.sources + batch).distinctBy { s -> Triple(s.url, s.magnet, s.fileIndex) }
+                            it.copy(sources = combined, sourceProgress = completed.toFloat() / total)
                         }
                     }
                 }
@@ -666,7 +668,7 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     fun switchLiveChannel(delta: Int): Boolean {
         val current = playback ?: return false
         if (current.title.kind != Kind.LIVE) return false
-        val channels = local.titles.filter { it.kind == Kind.LIVE }
+        val channels = local.liveTitles
         val filtered = when (liveGroup) {
             null -> channels
             "\u0000favorites" -> {

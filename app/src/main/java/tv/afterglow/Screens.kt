@@ -55,7 +55,7 @@ import java.time.format.FormatStyle
 @Composable
 internal fun LiveScreen(model: AfterglowViewModel) {
     val local = model.local
-    val channels = remember(local) { local.titles.filter { it.kind == Kind.LIVE } }
+    val channels = remember(local) { local.liveTitles }
     val groups = remember(channels) { channels.map(Title::group).distinct() }
     val favoriteKeys = remember(model.favorites) { model.favorites.filter { it.kind == Kind.LIVE }.mapTo(hashSetOf(), Title::key) }
     val selected = model.liveGroup
@@ -189,6 +189,7 @@ internal fun LiveScreen(model: AfterglowViewModel) {
 
 private const val FAVORITES_GROUP = "\u0000favorites"
 private val guideClock = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+private val defaultZoneId: ZoneId by lazy { ZoneId.systemDefault() }
 
 @Composable
 private fun Programme(program: Program?, fallback: String, modifier: Modifier) {
@@ -196,9 +197,8 @@ private fun Programme(program: Program?, fallback: String, modifier: Modifier) {
         Text(program?.title ?: fallback, color = if (program == null) Fog else Porcelain,
             fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (program != null) {
-            val zone = ZoneId.systemDefault()
-            val from = guideClock.format(Instant.ofEpochMilli(program.start).atZone(zone))
-            val to = guideClock.format(Instant.ofEpochMilli(program.end).atZone(zone))
+            val from = guideClock.format(Instant.ofEpochMilli(program.start).atZone(defaultZoneId))
+            val to = guideClock.format(Instant.ofEpochMilli(program.end).atZone(defaultZoneId))
             Muted("$from – $to", size = 10, maxLines = 1)
         }
     }
@@ -589,6 +589,7 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
     val title = detail.title
     val favorite = model.favorites.any { it.key == title.key }
     val seasons = remember(title.episodes) { title.episodes.groupBy(Episode::season) }
+    val seasonNumbers = remember(seasons) { seasons.keys.toList() }
     val seasonRowFocus = remember { FocusRequester() }
     val episodesListFocus = remember { FocusRequester() }
     var season by rememberSaveable(title.key) { mutableStateOf<Int?>(null) }
@@ -644,28 +645,27 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                                 Muted(title.description, size = 15, maxLines = 4)
                             }
                         }
-                        Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                if (resume != null) {
-                                    SpotlightAction("Resume", TvGlyph.PLAY, "detail/resume", preferred = true) {
-                                        model.resumePlayback(title, resume, fromBeginning = false)
-                                    }
-                                    SpotlightAction("Start from beginning", TvGlyph.RETRY, "detail/restart") {
-                                        model.resumePlayback(title, resume, fromBeginning = true)
-                                    }
-                                } else if (action != null) {
-                                    SpotlightAction(action, TvGlyph.PLAY, "detail/watch", preferred = true) {
-                                        model.pickSources(first.takeIf { title.kind == Kind.SERIES })
-                                    }
-                                }
-                                SpotlightFavorite(favorite, "detail/favorite") { model.toggleFavorite(title) }
-                            }
+                        Row(
+                            Modifier.padding(top = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                             if (resume != null) {
-                                SpotlightAction("Start with different source", TvGlyph.GRID, "detail/sources") {
+                                ExpandingIconAction(TvGlyph.PLAY, "Resume", "detail/resume", preferred = true) {
+                                    model.resumePlayback(title, resume, fromBeginning = false)
+                                }
+                                ExpandingIconAction(TvGlyph.RETRY, "Start from beginning", "detail/restart") {
+                                    model.resumePlayback(title, resume, fromBeginning = true)
+                                }
+                                ExpandingIconAction(TvGlyph.GRID, "Start with different source", "detail/sources") {
                                     model.pickSources(resume.episode)
                                 }
+                            } else if (action != null) {
+                                ExpandingIconAction(TvGlyph.PLAY, action, "detail/watch", preferred = true) {
+                                    model.pickSources(first.takeIf { title.kind == Kind.SERIES })
+                                }
                             }
+                            SpotlightFavorite(favorite, "detail/favorite") { model.toggleFavorite(title) }
                         }
                     }
                     if (title.cast.isNotEmpty() && castWidth != null) {
@@ -693,7 +693,7 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                                 contentPadding = PaddingValues(horizontal = BrowseRail, vertical = 9.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                items(seasons.keys.toList(), key = { it ?: -1 }) { number ->
+                                items(seasonNumbers, key = { it ?: -1 }) { number ->
                                     Box(Modifier.onRemoteDown { episodesListFocus.tryFocus() }) {
                                         Action(seasonLabel(number), TvGlyph.SERIES, "detail/season/$number",
                                             primary = number == activeSeason) { season = number ?: -1 }
@@ -726,6 +726,10 @@ private fun seasonLabel(season: Int?) = when (season) {
     else -> "Season $season"
 }
 
+private val EpisodeCardGradient = Brush.verticalGradient(
+    0f to Color.Transparent, .34f to Color.Transparent, 1f to Ink.copy(alpha = .97f)
+)
+
 @Composable
 private fun EpisodeCard(
     title: Title, episode: Episode, width: androidx.compose.ui.unit.Dp, resume: Resume?,
@@ -736,9 +740,7 @@ private fun EpisodeCard(
         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9)) {
             Prism(Modifier.matchParentSize())
             Artwork(episode.thumbnail.ifBlank { title.backdrop }, title.allowHttp, Modifier.matchParentSize())
-            Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-                0f to Color.Transparent, .34f to Color.Transparent, 1f to Ink.copy(alpha = .97f)
-            )))
+            Box(Modifier.matchParentSize().background(EpisodeCardGradient))
             Column(
                 Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp)
@@ -813,6 +815,7 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Ink)) {
         val columns = if (maxWidth >= 900.dp) 3 else 2
+        val chunked = remember(filteredSources, columns) { filteredSources.withIndex().chunked(columns) }
         Box(Modifier.fillMaxWidth().height(290.dp)) { SpotlightBackdrop(title, Ink) }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = Rail, top = 27.dp, end = Rail, bottom = 56.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -898,7 +901,6 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
                     Muted("No sources available from $currentTab.")
                 }
             }
-            val chunked = filteredSources.withIndex().chunked(columns)
             items(chunked, key = { row -> currentTab + "_" + row.first().value.provider + "_" + row.first().value.label + "_" + row.first().index }) { row ->
                 Row(
                     Modifier.fillMaxWidth(),

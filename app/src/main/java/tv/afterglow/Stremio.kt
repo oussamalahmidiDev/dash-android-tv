@@ -60,6 +60,9 @@ internal val openSubtitlesDefault = Addon(
     catalogs = emptyList()
 )
 
+private val stremioSchemeRegex = Regex("^stremio://", RegexOption.IGNORE_CASE)
+private val infoHashRegex = Regex("^[0-9a-fA-F]{40}$")
+
 internal class Stremio {
     private fun read(url: HttpUrl, http: Boolean): Pair<HttpUrl, JsonObject> = Network.fetch(url, http) { response ->
         val body = response.body ?: throw FeedError("The add-on returned an empty response.")
@@ -69,7 +72,7 @@ internal class Stremio {
     }
 
     fun install(input: String, http: Boolean): Addon {
-        val url = Network.checked(input.trim().replaceFirst(Regex("^stremio://", RegexOption.IGNORE_CASE), "https://"), http)
+        val url = Network.checked(input.trim().replaceFirst(stremioSchemeRegex, "https://"), http)
         val (resolved, root) = read(url, http)
         if (resolved.pathSegments.lastOrNull() != "manifest.json" || root.str("id").isBlank() || root.str("name").isBlank()) {
             throw FeedError("Enter the add-on’s manifest.json URL.")
@@ -133,7 +136,7 @@ internal class Stremio {
             val item = element.obj() ?: return@mapNotNull null
             val rawUrl = item.str("url")
             val url = rawUrl.takeIf(String::isNotBlank)?.httpUrl()
-            val hash = item.str("infoHash").takeIf { it.matches(Regex("[0-9a-fA-F]{40}")) }
+            val hash = item.str("infoHash").takeIf { it.matches(infoHashRegex) }
             val hashMagnet = hash?.let { value ->
                 val existingTrackers = item.strings("sources").filter { it.startsWith("tracker:") }
                     .map { it.removePrefix("tracker:") }
@@ -210,7 +213,8 @@ internal class Stremio {
             val number = item.number("episode")
             Episode(episodeId, item.str("title").ifBlank { item.str("name") }
                 .ifBlank { number?.let { "Episode $it" } ?: "Episode" }, item.number("season"), number,
-                item.image("thumbnail"))
+                item.image("thumbnail"),
+                extractYear(item.str("released").ifBlank { item.str("firstAired") }.ifBlank { item.str("year") }))
         }
         val parsedGenres = (strings("genres") + strings("genre") + str("genre").split(','))
             .map(String::trim).filter(String::isNotBlank).distinct()
@@ -222,6 +226,11 @@ internal class Stremio {
             genres = parsedGenres)
     }
 }
+
+private val yearRegex = Regex("""\b(?:18|19|20|21)\d{2}\b""")
+
+/** Extracts a four-digit release year from an ISO date or year string. */
+internal fun extractYear(raw: String): String = yearRegex.find(raw)?.value.orEmpty()
 
 private val hlsBadgeRegex = Regex("""(?:^|[\s•|(\[/\-])(HLS|M3U8)(?:$|[\s•)\]/,\-])""")
 private val progressiveBadgeRegex = Regex("""(?:^|[\s•|(\[/\-])(MP4|MKV|WEBM|AVI)(?:$|[\s•)\]/,\-])""")

@@ -120,6 +120,11 @@ internal fun FeaturedCarousel(model: AfterglowViewModel, titles: List<Title>, he
     }
 }
 
+private val BackdropHorizontalGradient = Brush.horizontalGradient(
+    0f to Ink, .28f to Ink.copy(alpha = .95f), .46f to Ink.copy(alpha = .62f),
+    .68f to Ink.copy(alpha = .14f), 1f to Ink.copy(alpha = .08f)
+)
+
 @Composable
 internal fun BoxScope.SpotlightBackdrop(title: Title, floor: Color) {
     Prism(Modifier.matchParentSize())
@@ -127,12 +132,14 @@ internal fun BoxScope.SpotlightBackdrop(title: Title, floor: Color) {
     Artwork(title.backdrop.ifBlank { title.poster }, title.allowHttp,
         Modifier.align(Alignment.CenterEnd).fillMaxWidth(if (hasBackdrop) 1f else .64f).fillMaxHeight(),
         alignment = Alignment.CenterEnd)
-    Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
-        0f to Ink, .28f to Ink.copy(alpha = .95f), .46f to Ink.copy(alpha = .62f),
-        .68f to Ink.copy(alpha = .14f), 1f to Ink.copy(alpha = .08f))))
-    Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-        0f to Ink.copy(alpha = .58f), .27f to Color.Transparent, .58f to Color.Transparent,
-        .87f to floor.copy(alpha = .62f), 1f to floor)))
+    Box(Modifier.matchParentSize().background(BackdropHorizontalGradient))
+    val floorGradient = remember(floor) {
+        Brush.verticalGradient(
+            0f to Ink.copy(alpha = .58f), .27f to Color.Transparent, .58f to Color.Transparent,
+            .87f to floor.copy(alpha = .62f), 1f to floor
+        )
+    }
+    Box(Modifier.matchParentSize().background(floorGradient))
 }
 
 @Composable

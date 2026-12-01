@@ -46,6 +46,7 @@ internal fun openFeed(input: InputStream, limit: Long): InputStream {
 
 private val attributes = Regex("""([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s,]+))""")
 private val episodePattern = Regex("""^(.+?)[\s._-]+S(\d{1,3})E(\d{1,4})(?!\d)[\s._:-]*(.*)$""", RegexOption.IGNORE_CASE)
+private val dotUnderscoreRegex = Regex("[._]+")
 internal const val OTHER_GROUP = "Other channels"
 
 internal fun parseM3u(reader: Reader, base: HttpUrl): List<FeedEntry> {
@@ -128,7 +129,7 @@ internal fun playlistTitles(source: Playlist, entries: List<FeedEntry>): List<Ti
                 group = entry.group, episodes = standalone, allowHttp = source.allowHttp, iptv = true)
         } else {
             val (show, season, number, label) = match.destructured
-            val displayName = show.replace(Regex("[._]+"), " ").trim()
+            val displayName = show.replace(dotUnderscoreRegex, " ").trim()
             val key = entry.group to displayName.lowercase(Locale.ROOT)
             showNames.putIfAbsent(key, displayName)
             val episode = Episode(entry.id, label.ifBlank { "Episode ${number.toInt()}" }, season.toInt(), number.toInt())
