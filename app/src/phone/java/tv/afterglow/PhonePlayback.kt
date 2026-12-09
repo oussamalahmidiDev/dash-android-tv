@@ -198,7 +198,9 @@ internal fun PlaybackScreen(
         problem = null
         try {
             if (activeSource.url != null) {
-                prepared = withContext(Dispatchers.IO) { direct(context, activeSource) }
+                prepared = withContext(Dispatchers.IO) {
+                    direct(context, activeSource, useCache = request.title.kind != Kind.LIVE)
+                }
             } else {
                 TorrentEngine.exclusive.withLock {
                     var active: TorrentEngine? = null
@@ -211,7 +213,12 @@ internal fun PlaybackScreen(
                         val video = metadata.firstOrNull { it.index == activeSource.fileIndex }
                             ?: metadata.singleOrNull() ?: run {
                                 files = metadata
-                                selection.receive().also { files = emptyList() }
+                                selection.receive().also { chosen ->
+                                    files = emptyList()
+                                    if (activeSource.fileIndex != chosen.index) {
+                                        model.rememberSource(request.title, request.episode, activeSource.copy(fileIndex = chosen.index))
+                                    }
+                                }
                             }
                         prepared = withContext(Dispatchers.IO) { torrentMedia(torrent, video, activeSource) }
                         awaitCancellation()
@@ -374,11 +381,10 @@ private fun PhoneVideo(
     val latestRecord by rememberUpdatedState(record)
     val latestStarted by rememberUpdatedState(onStarted)
     val live = request.title.kind == Kind.LIVE
-    val nextEpisode = remember(request.title, request.episode) {
-        val current = request.episode ?: return@remember null
-        val episodes = request.title.episodes
-        val idx = episodes.indexOfFirst { it.id == current.id }
-        if (idx >= 0) episodes.getOrNull(idx + 1) else null
+    val episodesList = model.details?.title?.takeIf { it.key == request.title.key }?.episodes
+        ?.ifEmpty { request.title.episodes } ?: request.title.episodes
+    val nextEpisode = remember(episodesList, request.episode) {
+        nextEpisodeAfter(episodesList, request.episode)
     }
     val hasMultipleLiveChannels = remember(live, model.local) {
         live && model.local.liveTitles.size > 1
@@ -435,11 +441,16 @@ private fun PhoneVideo(
         }
     }
 
-    var availableSubtitles by remember { mutableStateOf<List<Subtitle>>(emptyList()) }
-    var loadingSubtitles by remember { mutableStateOf(false) }
-    var selectedSubtitleUrl by remember { mutableStateOf<String?>(null) }
-    var activeCues by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
-    var subtitleDelayMs by remember { mutableLongStateOf(0L) }
+    val savedResume = remember(request.token) { model.getResume(request.title, request.episode) }
+    var availableSubtitles by remember(request.token) { mutableStateOf<List<Subtitle>>(emptyList()) }
+    var loadingSubtitles by remember(request.token) { mutableStateOf(false) }
+    var externalSubtitlesLoaded by remember(request.token) { mutableStateOf(false) }
+    var selectedSubtitleUrl by remember(request.token) { mutableStateOf<String?>(null) }
+    var selectedRememberedSubtitle by remember(request.token) { mutableStateOf<Subtitle?>(null) }
+    var activeCues by remember(request.token) { mutableStateOf<List<SubtitleCue>>(emptyList()) }
+    var subtitleDelayMs by remember(request.token) { mutableLongStateOf(savedResume?.subtitleDelayMs ?: 0L) }
+    var subtitleDecisionApplied by remember(request.token) { mutableStateOf(false) }
+    var externalRestoreFailed by remember(request.token) { mutableStateOf(false) }
 
     val embeddedSubtitleOptions = remember(tracks, player.trackSelectionParameters) {
         val type = C.TRACK_TYPE_TEXT
@@ -453,20 +464,23 @@ private fun PhoneVideo(
                 ?: "Track ${index + 1}"
             val override = androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, listOf(track))
             val selected = group.isTrackSelected(track)
-            TrackOption(label, selected, override, language = lang, source = "Embedded")
+            TrackOption(label, selected, override, language = lang, source = "Embedded", trackIndex = index)
         }
     }
     val coroutineScope = rememberCoroutineScope()
     var subtitleDownloadJob by remember { mutableStateOf<Job?>(null) }
 
-    fun selectExternalSubtitle(sub: Subtitle) {
+    fun selectExternalSubtitle(sub: Subtitle, persist: Boolean = true, isRememberedRestore: Boolean = false) {
         selectedSubtitleUrl = sub.url
+        selectedRememberedSubtitle = sub
+        subtitleDecisionApplied = true
         subtitleDownloadJob?.cancel()
         val selection = player.trackSelectionParameters.buildUpon()
         selection.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         player.trackSelectionParameters = selection.build()
 
         subtitleDownloadJob = coroutineScope.launch(Dispatchers.IO) {
+            var loaded = false
             try {
                 val req = Request.Builder().url(sub.url).header("User-Agent", "Mozilla/5.0").build()
                 val allowHttp = activeSource.allowHttp || sub.url.startsWith("https://", ignoreCase = true)
@@ -475,8 +489,11 @@ private fun PhoneVideo(
                         val text = resp.body?.string().orEmpty()
                         if (text.isNotBlank()) {
                             val parsed = parseSubtitles(text)
-                            withContext(Dispatchers.Main) {
-                                if (selectedSubtitleUrl == sub.url) activeCues = parsed
+                            if (parsed.isNotEmpty()) {
+                                loaded = true
+                                withContext(Dispatchers.Main) {
+                                    if (selectedSubtitleUrl == sub.url) activeCues = parsed
+                                }
                             }
                         }
                     }
@@ -486,42 +503,96 @@ private fun PhoneVideo(
             } catch (e: Exception) {
                 Log.e("AfterglowSubtitles", "Failed to download subtitle: ${e.message}")
             }
+            if (!loaded && isRememberedRestore) {
+                withContext(Dispatchers.Main) {
+                    if (selectedSubtitleUrl == sub.url) {
+                        externalRestoreFailed = true
+                    }
+                }
+            }
         }
-        model.record(request, position, duration, false, subtitleUrl = sub.url, subtitleLanguage = sub.language, subtitleDelayMs = subtitleDelayMs)
+        if (persist) {
+            model.saveSubtitlePreference(
+                request,
+                subtitleMode = "external",
+                subtitleUrl = sub.url,
+                subtitleLanguage = sub.language,
+                subtitleLabel = sub.label,
+                subtitleDelayMs = subtitleDelayMs,
+                updateSubtitleSelection = true
+            )
+        }
     }
 
-    fun selectEmbeddedSubtitle(option: TrackOption) {
+    fun selectEmbeddedSubtitle(option: TrackOption, persist: Boolean = true) {
         subtitleDownloadJob?.cancel()
         selectedSubtitleUrl = null
+        selectedRememberedSubtitle = null
         activeCues = emptyList()
+        subtitleDecisionApplied = true
         val selection = player.trackSelectionParameters.buildUpon()
         selection.clearOverridesOfType(C.TRACK_TYPE_TEXT)
         selection.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, option.override == null)
         option.override?.let(selection::setOverrideForType)
         player.trackSelectionParameters = selection.build()
-        model.record(request, position, duration, false, clearSubtitle = true, subtitleDelayMs = subtitleDelayMs)
+        if (persist) {
+            model.saveSubtitlePreference(
+                request,
+                subtitleMode = "embedded",
+                subtitleUrl = null,
+                subtitleLanguage = option.language,
+                subtitleLabel = option.label,
+                subtitleTrackIndex = option.trackIndex,
+                subtitleDelayMs = subtitleDelayMs,
+                updateSubtitleSelection = true
+            )
+        }
     }
 
-    fun disableSubtitles() {
+    fun disableSubtitles(persist: Boolean = true) {
         subtitleDownloadJob?.cancel()
         selectedSubtitleUrl = null
+        selectedRememberedSubtitle = null
         activeCues = emptyList()
+        subtitleDecisionApplied = true
         val selection = player.trackSelectionParameters.buildUpon()
+        selection.clearOverridesOfType(C.TRACK_TYPE_TEXT)
         selection.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         player.trackSelectionParameters = selection.build()
-        model.record(request, position, duration, false, clearSubtitle = true, subtitleDelayMs = subtitleDelayMs)
+        if (persist) {
+            model.saveSubtitlePreference(
+                request,
+                subtitleMode = "off",
+                subtitleUrl = null,
+                subtitleLanguage = null,
+                subtitleLabel = null,
+                subtitleTrackIndex = null,
+                subtitleDelayMs = subtitleDelayMs,
+                updateSubtitleSelection = true
+            )
+        }
     }
 
     fun adjustSubtitleDelay(delta: Long) {
         subtitleDelayMs = if (delta == 0L) 0L else (subtitleDelayMs + delta).coerceIn(-30_000L, 30_000L)
-        model.record(request, position, duration, false, subtitleDelayMs = subtitleDelayMs)
+        model.saveSubtitlePreference(request, subtitleDelayMs = subtitleDelayMs)
     }
 
     LaunchedEffect(request.token) {
-        val resume = model.getResume(request.title, request.episode)
-        if (resume != null) {
-            subtitleDelayMs = resume.subtitleDelayMs
-            selectedSubtitleUrl = resume.subtitleUrl
+        val savedMode = savedResume?.effectiveSubtitleMode
+        when (savedMode) {
+            "off" -> disableSubtitles(persist = false)
+            "external" -> {
+                val rememberedUrl = savedResume.subtitleUrl
+                if (!rememberedUrl.isNullOrBlank()) {
+                    val directSub = Subtitle(
+                        url = rememberedUrl,
+                        language = savedResume.subtitleLanguage ?: "und",
+                        label = savedResume.subtitleLabel.orEmpty()
+                    )
+                    selectExternalSubtitle(directSub, persist = false, isRememberedRestore = true)
+                }
+            }
         }
         loadingSubtitles = true
         val fetched = withContext(Dispatchers.IO) {
@@ -529,28 +600,64 @@ private fun PhoneVideo(
         }
         availableSubtitles = fetched
         loadingSubtitles = false
-
-        val allAvailable = (activeSource.subtitles + fetched).distinctBy { it.url }
-        val rememberedUrl = resume?.subtitleUrl
-        if (!rememberedUrl.isNullOrBlank()) {
-            allAvailable.firstOrNull { it.url == rememberedUrl }?.let(::selectExternalSubtitle)
-        } else if (model.defaultSubtitleLanguage != "Off") {
-            val preferredLang = model.defaultSubtitleLanguage
-            allAvailable.firstOrNull {
-                normalizeLanguage(it.language).equals(preferredLang, ignoreCase = true)
-            }?.let(::selectExternalSubtitle)
-        }
+        externalSubtitlesLoaded = true
     }
 
-    LaunchedEffect(tracks, selectedSubtitleUrl) {
-        if (selectedSubtitleUrl == null && model.defaultSubtitleLanguage != "Off") {
-            val preferredLang = model.defaultSubtitleLanguage
-            if (embeddedSubtitleOptions.none { it.selected }) {
-                embeddedSubtitleOptions.firstOrNull {
-                    it.language.equals(preferredLang, ignoreCase = true) ||
-                        it.label.contains(preferredLang, ignoreCase = true)
-                }?.let(::selectEmbeddedSubtitle)
+    LaunchedEffect(tracks, stage, externalSubtitlesLoaded, externalRestoreFailed, subtitleDecisionApplied) {
+        val tracksReady = stage == Player.STATE_READY || tracks.groups.isNotEmpty()
+        if (!tracksReady) return@LaunchedEffect
+        val savedMode = savedResume?.effectiveSubtitleMode
+        if (savedMode == "off") {
+            if (!player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) {
+                disableSubtitles(persist = false)
             }
+            return@LaunchedEffect
+        }
+        if (savedMode == "external") {
+            if (!externalRestoreFailed) return@LaunchedEffect
+            if (!externalSubtitlesLoaded) return@LaunchedEffect
+            val allExternal = (activeSource.subtitles + availableSubtitles).distinctBy { it.url }
+            val fallback = savedResume.subtitleLabel?.takeIf(String::isNotBlank)?.let { label ->
+                allExternal.firstOrNull { it.label.equals(label, ignoreCase = true) }
+            } ?: savedResume.subtitleLanguage?.let { lang ->
+                findMatchingExternalSubtitle(allExternal, lang)
+            }
+            externalRestoreFailed = false
+            if (fallback != null && fallback.url != selectedSubtitleUrl) {
+                selectExternalSubtitle(fallback, persist = false)
+            }
+            return@LaunchedEffect
+        }
+        if (subtitleDecisionApplied) return@LaunchedEffect
+        if (savedMode == "embedded") {
+            val matched = findRememberedEmbeddedTrack(
+                embeddedSubtitleOptions,
+                savedResume.subtitleLabel,
+                savedResume.subtitleLanguage,
+                savedResume.subtitleTrackIndex
+            )
+            if (matched != null) {
+                selectEmbeddedSubtitle(matched, persist = false)
+                return@LaunchedEffect
+            }
+        }
+        val preferredLang = model.defaultSubtitleLanguage
+        if (preferredLang.equals("Off", ignoreCase = true)) {
+            disableSubtitles(persist = false)
+            return@LaunchedEffect
+        }
+        val matchingEmbedded = findMatchingEmbeddedTrack(embeddedSubtitleOptions, preferredLang)
+        if (matchingEmbedded != null) {
+            selectEmbeddedSubtitle(matchingEmbedded, persist = false)
+            return@LaunchedEffect
+        }
+        if (!externalSubtitlesLoaded) return@LaunchedEffect
+        val allExternal = (activeSource.subtitles + availableSubtitles).distinctBy { it.url }
+        val matchingExternal = findMatchingExternalSubtitle(allExternal, preferredLang)
+        if (matchingExternal != null) {
+            selectExternalSubtitle(matchingExternal, persist = false)
+        } else {
+            disableSubtitles(persist = false)
         }
     }
 
@@ -1163,14 +1270,14 @@ private fun PhoneVideo(
 
         if (showSubtitlePicker) {
             SubtitleBottomSheet(
-                availableSubtitles = (activeSource.subtitles + availableSubtitles).distinctBy { it.url },
+                availableSubtitles = (listOfNotNull(selectedRememberedSubtitle) + activeSource.subtitles + availableSubtitles).distinctBy { it.url },
                 loading = loadingSubtitles,
                 embeddedOptions = embeddedSubtitleOptions,
                 selectedUrl = selectedSubtitleUrl,
                 subtitleDelayMs = subtitleDelayMs,
-                onSelectExternal = ::selectExternalSubtitle,
-                onSelectEmbedded = ::selectEmbeddedSubtitle,
-                onDisable = ::disableSubtitles,
+                onSelectExternal = { selectExternalSubtitle(it) },
+                onSelectEmbedded = { selectEmbeddedSubtitle(it) },
+                onDisable = { disableSubtitles() },
                 onAdjustDelay = ::adjustSubtitleDelay,
                 close = { showSubtitlePicker = false; showControls() }
             )
@@ -1328,7 +1435,9 @@ private fun SubtitleBottomSheet(
     val filteredEmbedded = remember(embeddedOptions, selectedLanguage, selectedSource) {
         if (selectedSource != "All" && selectedSource != "Embedded") emptyList()
         else embeddedOptions.filter { track ->
-            selectedLanguage == "All" || track.language.equals(selectedLanguage, ignoreCase = true)
+            selectedLanguage == "All" ||
+                languagesMatch(track.language, selectedLanguage) ||
+                languagesMatch(track.label, selectedLanguage)
         }
     }
     val filteredExternal = remember(availableSubtitles, selectedLanguage, selectedSource) {
@@ -1338,7 +1447,7 @@ private fun SubtitleBottomSheet(
                 "OpenSubtitles" -> sub.source.isBlank() || sub.source.equals("OpenSubtitles", ignoreCase = true)
                 else -> sub.source.equals(selectedSource, ignoreCase = true)
             }
-            val langMatch = selectedLanguage == "All" || normalizeLanguage(sub.language).equals(selectedLanguage, ignoreCase = true)
+            val langMatch = selectedLanguage == "All" || languagesMatch(sub.language, selectedLanguage)
             srcMatch && langMatch
         }
     }

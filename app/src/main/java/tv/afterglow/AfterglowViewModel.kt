@@ -74,7 +74,9 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     var recentSearches by mutableStateOf<List<String>>(emptyList()); private set
     var defaultQuality by mutableStateOf("1080p"); private set
     var defaultSubtitleLanguage by mutableStateOf("English"); private set
+    var defaultAudioLanguage by mutableStateOf("Auto"); private set
     var audioPassthrough by mutableStateOf(false); private set
+    var autoFallbackSource by mutableStateOf(false); private set
     var subtitleFontSize by mutableStateOf(22); private set
     var subtitleBgAlpha by mutableStateOf(0.72f); private set
 
@@ -88,12 +90,19 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
                 shelves = saved.shelves
                 favorites = saved.favorites
                 progress = saved.progress
+                saved.progress.forEach { item ->
+                    item.source?.let { source ->
+                        lastChosenSources.putIfAbsent(item.key, source)
+                    }
+                }
                 recentChannels = saved.recentChannels
                 p2p = saved.p2p
                 recentSearches = saved.recentSearches
                 defaultQuality = saved.defaultQuality
                 defaultSubtitleLanguage = saved.defaultSubtitleLanguage
+                defaultAudioLanguage = saved.defaultAudioLanguage
                 audioPassthrough = saved.audioPassthrough
+                autoFallbackSource = saved.autoFallbackSource
                 subtitleFontSize = saved.subtitleFontSize
                 subtitleBgAlpha = saved.subtitleBgAlpha
             } catch (cancelled: CancellationException) {
@@ -433,9 +442,19 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         viewModelScope.launch { attempt { library.saveDefaultSubtitleLanguage(lang) } }
     }
 
+    fun updateDefaultAudioLanguage(lang: String) {
+        defaultAudioLanguage = lang
+        viewModelScope.launch { attempt { library.saveDefaultAudioLanguage(lang) } }
+    }
+
     fun updateAudioPassthrough(enabled: Boolean) {
         audioPassthrough = enabled
         viewModelScope.launch { attempt { library.saveAudioPassthrough(enabled) } }
+    }
+
+    fun updateAutoFallbackSource(enabled: Boolean) {
+        autoFallbackSource = enabled
+        viewModelScope.launch { attempt { library.saveAutoFallbackSource(enabled) } }
     }
 
     fun updateSubtitleFontSize(sizeSp: Int) {
@@ -467,6 +486,53 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
                 progressWrites.withLock { attempt { library.clearProgress(keys) } }
             }
         }
+    }
+
+    fun markWatched(title: Title, episode: Episode? = null) {
+        if (title.kind == Kind.LIVE) return
+        val key = playbackKey(title, episode)
+        val existing = progress.firstOrNull { it.key == key }
+        val updated = Resume(
+            title = title,
+            episode = episode,
+            position = 0L,
+            updated = System.currentTimeMillis(),
+            duration = existing?.duration,
+            source = existing?.source ?: lastChosenSources[key],
+            subtitleUrl = existing?.subtitleUrl,
+            subtitleLanguage = existing?.subtitleLanguage,
+            subtitleDelayMs = existing?.subtitleDelayMs ?: 0L,
+            ended = true,
+            subtitleMode = existing?.subtitleMode,
+            subtitleLabel = existing?.subtitleLabel,
+            subtitleTrackIndex = existing?.subtitleTrackIndex
+        )
+        progress = listOf(updated) + progress.filterNot { it.key == key }
+        viewModelScope.launch {
+            progressWrites.withLock { attempt { library.progress(key, updated) } }
+        }
+    }
+
+    fun markUnwatched(title: Title, episode: Episode? = null) {
+        if (title.kind == Kind.LIVE) return
+        val key = playbackKey(title, episode)
+        progress = progress.filterNot { it.key == key }
+        viewModelScope.launch {
+            progressWrites.withLock { attempt { library.clearProgress(listOf(key)) } }
+        }
+    }
+
+    fun openSourcePickerFor(title: Title, episode: Episode? = null) {
+        if (title.kind == Kind.LIVE) {
+            open(title)
+            return
+        }
+        detailsJob?.cancel()
+        sourceJob?.cancel()
+        val existing = getResume(title, episode)
+        targetResumePosition = existing?.takeIf(Resume::canResume)?.position
+        details = Details(title, episode = episode, showSources = true, loading = false)
+        pickSources(episode)
     }
 
     private fun saveRecentChannels() {
@@ -606,10 +672,53 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         start(active.title, active.episode, source, targetPos)
     }
 
+    fun savedPlayableSource(title: Title, episode: Episode?): Source? {
+        val key = playbackKey(title, episode)
+        val source = lastChosenSources[key] ?: getResume(title, episode)?.source ?: return null
+        return source.takeIf { it.url != null || p2p }
+    }
+
+    fun hasSavedPlayableSource(title: Title, episode: Episode?): Boolean =
+        savedPlayableSource(title, episode) != null
+
+    fun playOrPickSources(title: Title, episode: Episode?, fromBeginning: Boolean = false) {
+        val existing = getResume(title, episode)
+        val savedSource = savedPlayableSource(title, episode)
+        if (savedSource != null) {
+            val targetPos = when {
+                fromBeginning -> 0L
+                existing?.canResume == true -> existing.position
+                else -> 0L
+            }
+            start(title, episode, savedSource, targetPos, reuse = !fromBeginning)
+        } else {
+            targetResumePosition = if (fromBeginning) 0L else existing?.takeIf(Resume::canResume)?.position
+            pickSources(episode)
+        }
+    }
+
+    fun openContinueWatching(resume: Resume) {
+        if (resume.title.kind == Kind.LIVE) {
+            open(resume.title)
+            return
+        }
+        val savedSource = savedPlayableSource(resume.title, resume.episode)
+        open(resume.title)
+        if (savedSource != null) {
+            start(
+                resume.title,
+                resume.episode,
+                savedSource,
+                if (resume.canResume) resume.position else 0L,
+                reuse = true
+            )
+        }
+    }
+
     fun resumePlayback(title: Title, resume: Resume, fromBeginning: Boolean = false) {
         val targetPos = if (fromBeginning) 0L else resume.position
         val key = playbackKey(title, resume.episode)
-        val savedSource = resume.source ?: lastChosenSources[key]
+        val savedSource = lastChosenSources[key] ?: resume.source
         if (savedSource != null && (savedSource.url != null || p2p)) {
             start(title, resume.episode, savedSource, targetPos, reuse = !fromBeginning)
         } else {
@@ -662,7 +771,40 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         exitPlayback()
         val baseTitle = details?.title?.takeIf { it.key == title.key } ?: title
         details = Details(baseTitle, loading = false)
-        pickSources(episode)
+        playOrPickSources(baseTitle, episode)
+    }
+
+    fun autoPlayNextEpisode(title: Title, nextEpisode: Episode) {
+        val baseTitle = details?.title?.takeIf { it.key == title.key } ?: title
+        val savedSource = savedPlayableSource(baseTitle, nextEpisode)
+        if (savedSource != null) {
+            details = Details(baseTitle, loading = false)
+            start(baseTitle, nextEpisode, savedSource, startPosition = 0L, reuse = false)
+            return
+        }
+        playerSourceJob?.cancel()
+        playerSourceJob = viewModelScope.launch {
+            val found = attempt { library.sources(addons, local, baseTitle, nextEpisode) }.orEmpty()
+            val best = pickBestSource(found, defaultQuality, p2p)
+            if (best != null) {
+                rememberSource(baseTitle, nextEpisode, best)
+                details = Details(baseTitle, loading = false)
+                start(baseTitle, nextEpisode, best, startPosition = 0L, reuse = false)
+            } else {
+                openEpisodeSources(baseTitle, nextEpisode)
+            }
+        }
+    }
+
+    fun nextFallbackSource(current: Source, tried: List<Source>): Source? {
+        val pool = (playerSources + details?.sources.orEmpty())
+            .distinctBy { Triple(it.url, it.magnet, it.fileIndex) }
+            .filter { candidate ->
+                (candidate.url != null || p2p) &&
+                    !candidate.matchesSavedSource(current) &&
+                    tried.none { prev -> candidate.matchesSavedSource(prev) }
+            }
+        return pickBestSource(pool, defaultQuality, p2p)
     }
 
     fun switchLiveChannel(delta: Int): Boolean {
@@ -699,7 +841,49 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
 
     fun getResume(title: Title, episode: Episode?): Resume? {
         val key = playbackKey(title, episode)
-        return progress.firstOrNull { it.key == key }
+        progress.firstOrNull { it.key == key }?.let { return it }
+        if (episode?.season != null && episode.number != null) {
+            return progress.firstOrNull {
+                it.title.key == title.key &&
+                    it.episode?.season == episode.season &&
+                    it.episode.number == episode.number
+            }
+        }
+        return null
+    }
+
+    fun latestTitleProgress(title: Title): Resume? = latestTitleActivity(progress, title.key)
+
+    fun saveSubtitlePreference(
+        request: PlayRequest,
+        subtitleMode: String? = null,
+        subtitleUrl: String? = null,
+        subtitleLanguage: String? = null,
+        subtitleLabel: String? = null,
+        subtitleTrackIndex: Int? = null,
+        subtitleDelayMs: Long? = null,
+        updateSubtitleSelection: Boolean = false
+    ) {
+        if (request.title.kind == Kind.LIVE || dismissedPlaybackToken == request.token) return
+        val key = playbackKey(request.title, request.episode)
+        val prev = progress.firstOrNull { it.key == key }
+        val base = prev ?: Resume(
+            request.title, request.episode, 0L, System.currentTimeMillis(), null,
+            lastChosenSources[key] ?: request.source
+        )
+        val updated = base.copy(
+            source = lastChosenSources[key] ?: base.source ?: request.source,
+            subtitleMode = if (updateSubtitleSelection) subtitleMode else base.subtitleMode,
+            subtitleUrl = if (updateSubtitleSelection) subtitleUrl else base.subtitleUrl,
+            subtitleLanguage = if (updateSubtitleSelection) subtitleLanguage else base.subtitleLanguage,
+            subtitleLabel = if (updateSubtitleSelection) subtitleLabel else base.subtitleLabel,
+            subtitleTrackIndex = if (updateSubtitleSelection) subtitleTrackIndex else base.subtitleTrackIndex,
+            subtitleDelayMs = subtitleDelayMs ?: base.subtitleDelayMs
+        )
+        progress = listOf(updated) + progress.filterNot { it.key == key }
+        viewModelScope.launch {
+            progressWrites.withLock { attempt { library.progress(key, updated) } }
+        }
     }
 
     fun exitPlayback() {
@@ -738,14 +922,18 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         val key = playbackKey(request.title, request.episode)
         val prev = progress.firstOrNull { it.key == key }
         val knownDuration = duration.takeIf { it > 0 } ?: prev?.duration
-        if (ended && prev?.ended == true) return
+        val completed = ended || isPositionWatched(position, knownDuration)
+        if (completed && prev?.ended == true) return
         val item = Resume(
-            request.title, request.episode, position, System.currentTimeMillis(), knownDuration,
+            request.title, request.episode, if (ended) 0L else position, System.currentTimeMillis(), knownDuration,
             lastChosenSources[key] ?: request.source,
             subtitleUrl = if (clearSubtitle) null else (subtitleUrl ?: prev?.subtitleUrl),
             subtitleLanguage = if (clearSubtitle) null else (subtitleLanguage ?: prev?.subtitleLanguage),
             subtitleDelayMs = subtitleDelayMs ?: prev?.subtitleDelayMs ?: 0L,
-            ended = ended
+            ended = completed,
+            subtitleMode = if (clearSubtitle) null else (if (subtitleUrl != null) "external" else prev?.subtitleMode),
+            subtitleLabel = if (clearSubtitle) null else prev?.subtitleLabel,
+            subtitleTrackIndex = if (clearSubtitle) null else prev?.subtitleTrackIndex
         )
         progress = listOf(item) + progress.filterNot { it.key == key }
         viewModelScope.launch {

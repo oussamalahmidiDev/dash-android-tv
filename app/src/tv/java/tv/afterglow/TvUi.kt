@@ -11,8 +11,12 @@ import androidx.activity.viewModels
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -162,7 +166,11 @@ internal fun RemoteButton(
     val requester = area?.entry?.takeIf { isEntryTarget } ?: ownRequester
     var focused by remember { mutableStateOf(false) }
     var keyPressStartedHere by remember { mutableStateOf(false) }
-    val lift by animateFloatAsState(if (focused) 1f else 0f, tween(155), label = "remote focus")
+    val lift by animateFloatAsState(
+        if (focused) 1f else 0f,
+        spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 420f),
+        label = "remote focus"
+    )
     val shape = remember(radius) { RoundedCornerShape(radius.dp) }
     val shouldAutoFocus = enabled && area != null && !area.settled && isEntryTarget
     LaunchedEffect(area, id, shouldAutoFocus) {
@@ -220,9 +228,9 @@ internal fun RemoteButton(
                 ambientShadowColor = Ink
                 spotShadowColor = Ink
                 this.shape = shape
+                this.clip = true
                 alpha = if (enabled) 1f else .48f
             }
-            .clip(shape)
             .background(if (filled) Porcelain else if (focused) Slate else Color.Transparent)
             .then(
                 if (focused && focusBorderColor != Color.Transparent) {
@@ -255,10 +263,12 @@ internal fun Action(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TvApp(model: AfterglowViewModel) {
     val memory = remember { FocusMemory() }
     val saved = rememberSaveableStateHolder()
+    val smoothScroll = rememberSmoothBringIntoViewSpec(leadingInset = 40.dp, trailingInset = 64.dp)
     var enterTabContent by remember { mutableStateOf(false) }
     val playback = model.playback
     val detail = model.details
@@ -273,6 +283,7 @@ private fun TvApp(model: AfterglowViewModel) {
     val catalog = browseShelves.firstOrNull { it.id == model.catalog }
     val resumeCatalog = Kind.entries.firstOrNull { continueCatalog(it) == model.catalog }
     val showAllResumes = model.catalog == continueCatalog(null)
+    CompositionLocalProvider(LocalBringIntoViewSpec provides smoothScroll) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         if (playback == null || minimized) {
             when {
@@ -367,6 +378,7 @@ private fun TvApp(model: AfterglowViewModel) {
                 }
             }
         }
+    }
     }
 }
 
@@ -715,7 +727,7 @@ internal fun CatalogScreen(shelf: Shelf, model: AfterglowViewModel) {
                     }
                 }
             }
-            items(rows, key = { row -> row.first().value.key }) { row ->
+            items(rows, key = { row -> row.first().value.key }, contentType = { "catalog-row" }) { row ->
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(gap)

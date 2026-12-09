@@ -14,11 +14,15 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.Util
+import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -30,6 +34,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import okhttp3.Request
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -41,6 +46,26 @@ internal const val DefaultPlayerUserAgent = "AndroidXMedia3/1.9.2"
 internal const val InitialBufferMs = 1_000
 internal const val RebufferMs = 2_000
 internal const val LiveRewindMs = 30_000L
+internal const val ForwardBufferMinMs = 30_000
+internal const val ForwardBufferMaxMs = 60_000
+internal const val BackBufferMs = 30_000
+internal const val DirectMediaCacheMaxBytes = 256L * 1024 * 1024
+
+private object MediaDiskCache {
+    @Volatile private var instance: SimpleCache? = null
+
+    fun get(context: Context): SimpleCache? = instance ?: synchronized(this) {
+        instance ?: attempt {
+            val dir = File(context.applicationContext.cacheDir, "media-cache")
+            dir.mkdirs()
+            SimpleCache(
+                dir,
+                LeastRecentlyUsedCacheEvictor(DirectMediaCacheMaxBytes),
+                StandaloneDatabaseProvider(context.applicationContext)
+            )
+        }?.also { instance = it }
+    }
+}
 
 internal fun effectiveStreamUserAgent(headers: Map<String, String>): String =
     headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
@@ -71,7 +96,7 @@ internal fun sniffStreamMimeType(finalUrlPath: String, contentType: String?, bod
     }
 }
 
-internal fun direct(context: Context, source: Source): Prepared {
+internal fun direct(context: Context, source: Source, useCache: Boolean = true): Prepared {
     val url = Network.checked(checkNotNull(source.url), source.allowHttp)
     val userAgent = effectiveStreamUserAgent(source.headers)
     val client = Network.client(source.allowHttp).newBuilder()
@@ -131,11 +156,27 @@ internal fun direct(context: Context, source: Source): Prepared {
             throw FeedError("This web source returned a webpage instead of a playable stream.")
         }
     }
-    val item = MediaItem.Builder().setUri(playbackUrl.toString()).setMimeType(type)
-        .setSubtitleConfigurations(subtitleConfigurations(source)).build()
+    val isAdaptiveManifest = type == MimeTypes.APPLICATION_M3U8 || type == MimeTypes.APPLICATION_MPD
+    val itemBuilder = MediaItem.Builder()
+        .setUri(playbackUrl.toString())
+        .setMimeType(type)
+        .setSubtitleConfigurations(subtitleConfigurations(source))
+    if (useCache && !isAdaptiveManifest) {
+        // Stable cache key based on original stream URL so rotated redirect tokens still hit disk cache.
+        itemBuilder.setCustomCacheKey("vod:${digest(url.toString())}")
+    }
+    val item = itemBuilder.build()
     val okHttp = OkHttpDataSource.Factory(client)
         .setUserAgent(userAgent)
-    val factory = DefaultDataSource.Factory(context, okHttp)
+    val upstream: DataSource.Factory = if (useCache) {
+        MediaDiskCache.get(context)?.let { diskCache ->
+            CacheDataSource.Factory()
+                .setCache(diskCache)
+                .setUpstreamDataSourceFactory(okHttp)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        } ?: okHttp
+    } else okHttp
+    val factory = DefaultDataSource.Factory(context, upstream)
     return Prepared(item, factory)
 }
 
@@ -192,6 +233,39 @@ internal fun liveRewindTarget(currentPosition: Long, rewindAmountMs: Long = Live
 
 internal fun liveAdvanceTarget(currentPosition: Long, liveEdgePosition: Long, advanceAmountMs: Long = 10_000L): Long =
     (currentPosition + advanceAmountMs).coerceAtMost(liveEdgePosition)
+
+internal fun shouldKeepPendingSeek(
+    pendingTargetMs: Long,
+    playerPositionMs: Long,
+    elapsedSinceSeekMs: Long,
+    isReady: Boolean
+): Boolean {
+    if (elapsedSinceSeekMs >= 3_000L) return false
+    if (kotlin.math.abs(playerPositionMs - pendingTargetMs) <= 1_500L) return false
+    if (isReady && elapsedSinceSeekMs >= 450L) return false
+    return true
+}
+
+internal fun formatSeekDelta(deltaMs: Long): String {
+    val sign = if (deltaMs >= 0L) "+" else "-"
+    val totalSec = kotlin.math.abs(deltaMs) / 1000L
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return when {
+        mins > 0 && secs > 0 -> "$sign${mins}m ${secs}s"
+        mins > 0 -> "$sign${mins}m"
+        else -> "$sign${secs}s"
+    }
+}
+
+internal fun findMatchingAudioTrack(options: List<TrackOption>, preferredLanguage: String): TrackOption? {
+    if (preferredLanguage.isBlank() || preferredLanguage.equals("Auto", ignoreCase = true)) return null
+    return options.firstOrNull { track ->
+        track.language.isNotBlank() && languagesMatch(track.language, preferredLanguage)
+    } ?: options.firstOrNull { track ->
+        languagesMatch(track.label, preferredLanguage)
+    }
+}
 
 internal fun pickBestSource(sources: List<Source>, preferredQuality: String, p2p: Boolean): Source? {
     val playable = sources.filter { it.url != null || p2p }
@@ -287,13 +361,13 @@ private class PcmPreferredAudioSink(
 internal fun makePlayer(context: Context, media: Prepared, position: Long, audioPassthrough: Boolean = false): ExoPlayer {
     val loadControl = DefaultLoadControl.Builder()
         .setBufferDurationsMs(
-            /* minBufferMs = */ 15_000,
-            /* maxBufferMs = */ 50_000,
+            /* minBufferMs = */ ForwardBufferMinMs,
+            /* maxBufferMs = */ ForwardBufferMaxMs,
             /* bufferForPlaybackMs = */ InitialBufferMs,
             /* bufferForPlaybackAfterRebufferMs = */ RebufferMs
         )
-        .setPrioritizeTimeOverSizeThresholds(false)
-        .setBackBuffer(LiveRewindMs.toInt(), true)
+        .setPrioritizeTimeOverSizeThresholds(true)
+        .setBackBuffer(BackBufferMs, true)
         .build()
 
     val trackSelector = DefaultTrackSelector(context).apply {
@@ -343,7 +417,7 @@ internal fun makePlayer(context: Context, media: Prepared, position: Long, audio
 
 internal data class TrackOption(
     val label: String, val selected: Boolean, val override: TrackSelectionOverride? = null,
-    val language: String = "", val source: String = "Embedded"
+    val language: String = "", val source: String = "Embedded", val trackIndex: Int = -1
 )
 
 internal fun formatAudioTrackLabel(format: Format, index: Int): String {
@@ -515,14 +589,14 @@ internal fun parseSubtitles(content: String): List<SubtitleCue> {
 internal fun normalizeLanguage(code: String): String {
     val clean = code.trim().lowercase(Locale.ROOT)
     return when {
-        clean == "en" || clean == "eng" || clean.startsWith("en-") || clean == "english" -> "English"
-        clean == "fr" || clean == "fre" || clean == "fra" || clean.startsWith("fr-") || clean == "french" || clean == "français" -> "Français"
-        clean == "ar" || clean == "ara" || clean.startsWith("ar-") || clean == "arabic" || clean == "العربية" -> "العربية"
-        clean == "es" || clean == "spa" || clean == "spanish" || clean == "español" -> "Español"
-        clean == "de" || clean == "ger" || clean == "deu" || clean == "german" || clean == "deutsch" -> "Deutsch"
-        clean == "it" || clean == "ita" || clean == "italian" || clean == "italiano" -> "Italiano"
-        clean == "pt" || clean == "por" || clean == "portuguese" -> "Português"
-        clean == "ru" || clean == "rus" || clean == "russian" -> "Русский"
+        clean == "en" || clean == "eng" || clean.startsWith("en-") || clean.startsWith("en_") || clean == "english" -> "English"
+        clean == "fr" || clean == "fre" || clean == "fra" || clean.startsWith("fr-") || clean.startsWith("fr_") || clean == "french" || clean == "français" || clean == "francais" -> "Français"
+        clean == "ar" || clean == "ara" || clean.startsWith("ar-") || clean.startsWith("ar_") || clean == "arabic" || clean == "العربية" -> "العربية"
+        clean == "es" || clean == "spa" || clean.startsWith("es-") || clean.startsWith("es_") || clean == "spanish" || clean == "español" || clean == "espanol" -> "Español"
+        clean == "de" || clean == "ger" || clean == "deu" || clean.startsWith("de-") || clean.startsWith("de_") || clean == "german" || clean == "deutsch" -> "Deutsch"
+        clean == "it" || clean == "ita" || clean.startsWith("it-") || clean.startsWith("it_") || clean == "italian" || clean == "italiano" -> "Italiano"
+        clean == "pt" || clean == "por" || clean.startsWith("pt-") || clean.startsWith("pt_") || clean == "portuguese" || clean == "português" || clean == "portugues" -> "Português"
+        clean == "ru" || clean == "rus" || clean.startsWith("ru-") || clean.startsWith("ru_") || clean == "russian" || clean == "русский" -> "Русский"
         else -> try {
             val loc = Locale.forLanguageTag(clean)
             loc.displayLanguage.takeIf(String::isNotBlank)?.replaceFirstChar { it.uppercase() } ?: code
@@ -530,4 +604,123 @@ internal fun normalizeLanguage(code: String): String {
             code.replaceFirstChar { it.uppercase() }
         }
     }
+}
+
+internal fun languagesMatch(candidate: String, preferred: String): Boolean {
+    val cand = candidate.trim()
+    val pref = preferred.trim()
+    if (cand.isEmpty() || pref.isEmpty() || pref.equals("Off", ignoreCase = true)) return false
+    val normCand = normalizeLanguage(cand)
+    val normPref = normalizeLanguage(pref)
+    if (normCand.equals(normPref, ignoreCase = true)) return true
+    if (cand.equals(pref, ignoreCase = true)) return true
+    val token = cand.substringBefore(' ').substringBefore('(').substringBefore('[').substringBefore('-').trim()
+    if (token.isNotEmpty() && normalizeLanguage(token).equals(normPref, ignoreCase = true)) return true
+    return cand.contains(pref, ignoreCase = true) || cand.contains(normPref, ignoreCase = true)
+}
+
+internal fun findMatchingEmbeddedTrack(options: List<TrackOption>, preferredLanguage: String): TrackOption? {
+    if (preferredLanguage.isBlank() || preferredLanguage.equals("Off", ignoreCase = true)) return null
+    val matches = options.filter {
+        languagesMatch(it.language, preferredLanguage) || languagesMatch(it.label, preferredLanguage)
+    }
+    if (matches.isEmpty()) return null
+    return matches.firstOrNull { !it.label.contains("forced", ignoreCase = true) } ?: matches.first()
+}
+
+internal fun findRememberedEmbeddedTrack(
+    options: List<TrackOption>,
+    label: String?,
+    language: String?,
+    trackIndex: Int?
+): TrackOption? {
+    if (options.isEmpty()) return null
+    if (!label.isNullOrBlank() && !language.isNullOrBlank()) {
+        options.firstOrNull {
+            it.label.equals(label, ignoreCase = true) && languagesMatch(it.language, language)
+        }?.let { return it }
+    }
+    if (!label.isNullOrBlank()) {
+        options.firstOrNull { it.label.equals(label, ignoreCase = true) }?.let { return it }
+    }
+    if (trackIndex != null && trackIndex >= 0) {
+        options.firstOrNull { it.trackIndex == trackIndex }?.let { return it }
+    }
+    if (!language.isNullOrBlank()) {
+        findMatchingEmbeddedTrack(options, language)?.let { return it }
+    }
+    return null
+}
+
+internal fun findMatchingExternalSubtitle(subtitles: List<Subtitle>, preferredLanguage: String): Subtitle? {
+    if (preferredLanguage.isBlank() || preferredLanguage.equals("Off", ignoreCase = true)) return null
+    return subtitles.firstOrNull { languagesMatch(it.language, preferredLanguage) }
+}
+
+private val iptvPrefixRegex = Regex("""^(?:\|[A-Za-z0-9]{2,5}\|\s*|\[[A-Za-z0-9]{2,5}\]\s*|(?:[A-Z]{2,4}|VOD|MULTI|FR|EN|AR|ES|DE|US|UK)\s*[-:|/]\s*)+""")
+private val bracketedMetaRegex = Regex("""[\[(][^\]()]*[\])]""")
+private val releaseTagRegex = Regex(
+    """\b(?:2160p|1080p|720p|480p|4k|uhd|fhd|hd|sd|hdr10?\+?|dolby\s*vision|dv|web[-.\s]?dl|webrip|bluray|blu[-.\s]?ray|bdrip|dvdrip|hdtv|remux|x264|x265|h\.?264|h\.?265|hevc|av1|aac|ac3|eac3|dts|atmos|multi|truefrench|vostfr|french|vf|vff|vfq|vo|subfrench|dubbed|subbed|extended|unrated|directors?\.?\s*cut|proper|repack)\b.*$""",
+    RegexOption.IGNORE_CASE
+)
+private val trailingYearRegex = Regex("""(?<=.{2})\s+(?:19|20)\d{2}\s*$""")
+private val diacriticsRegex = Regex("""\p{InCombiningDiacriticalMarks}+""")
+private val nonAlnumRegex = Regex("""[^a-z0-9]+""")
+
+internal fun cleanTitleForSubtitleLookup(rawName: String): String {
+    var cleaned = rawName.trim()
+    cleaned = cleaned.replace(iptvPrefixRegex, "")
+    cleaned = cleaned.replace(bracketedMetaRegex, " ")
+    cleaned = cleaned.replace('.', ' ').replace('_', ' ')
+    cleaned = cleaned.replace(releaseTagRegex, " ")
+    cleaned = cleaned.replace(trailingYearRegex, "")
+    cleaned = cleaned.replace(Regex("""\s+[-:|/]\s*$"""), "")
+    return cleaned.replace(Regex("""\s+"""), " ").trim()
+}
+
+internal fun normalizeTitleForLooseMatch(name: String): String {
+    val cleaned = cleanTitleForSubtitleLookup(name)
+    val decomposed = java.text.Normalizer.normalize(cleaned, java.text.Normalizer.Form.NFD)
+    val ascii = diacriticsRegex.replace(decomposed, "")
+        .lowercase(Locale.ROOT)
+        .replace("&", " and ")
+    return nonAlnumRegex.replace(ascii, " ").trim()
+}
+
+internal fun scoreTitleLooseMatch(queryName: String, candidateName: String): Int {
+    val q = normalizeTitleForLooseMatch(queryName)
+    val c = normalizeTitleForLooseMatch(candidateName)
+    if (q.isEmpty() || c.isEmpty()) return 0
+    if (q == c) return 100
+    if (c.startsWith("$q ") || q.startsWith("$c ")) return 85
+    if ((q.length >= 3 && c.contains(q)) || (c.length >= 3 && q.contains(c))) return 75
+    val qTokens = q.split(' ').filter { it.isNotEmpty() }.toSet()
+    val cTokens = c.split(' ').filter { it.isNotEmpty() }.toSet()
+    if (qTokens.isEmpty() || cTokens.isEmpty()) return 0
+    val overlap = qTokens.intersect(cTokens).size
+    val minSize = minOf(qTokens.size, cTokens.size)
+    val maxSize = maxOf(qTokens.size, cTokens.size)
+    if (overlap == minSize && minSize >= 2) return 70
+    val ratio = overlap.toDouble() / maxSize
+    return if (ratio >= 0.60) (50 + (ratio * 20).toInt()) else 0
+}
+
+internal fun matchesTitleNameLoosely(queryName: String, candidateName: String): Boolean =
+    scoreTitleLooseMatch(queryName, candidateName) > 0
+
+internal fun buildSubtitleCandidateIds(title: Title, episode: Episode?, resolvedImdbId: String? = null): List<String> {
+    val ids = linkedSetOf<String>()
+    val primary = episode?.id ?: title.id
+    if (primary.isNotBlank()) ids += primary
+    if (episode != null && title.id.startsWith("tt") && episode.season != null && episode.number != null) {
+        ids += "${title.id}:${episode.season}:${episode.number}"
+    }
+    if (!resolvedImdbId.isNullOrBlank()) {
+        if (title.kind == Kind.SERIES && episode?.season != null && episode.number != null) {
+            ids += "$resolvedImdbId:${episode.season}:${episode.number}"
+        } else if (title.kind == Kind.MOVIE) {
+            ids += resolvedImdbId
+        }
+    }
+    return ids.toList()
 }

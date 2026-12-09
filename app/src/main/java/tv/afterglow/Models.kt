@@ -94,27 +94,58 @@ internal data class Source(
 internal data class Shelf(val id: String, val name: String, val kind: Kind, val titles: List<Title>,
                           val nextOffset: Int? = null)
 
+internal fun isPositionWatched(position: Long, duration: Long?): Boolean {
+    if (duration == null || duration <= 0L || position < 1_000L) return false
+    return duration - position < 60_000L || (duration >= 300_000L && position * 100L >= duration * 95L)
+}
+
 @Serializable
 internal data class Resume(
     val title: Title, val episode: Episode?, val position: Long, val updated: Long,
     val duration: Long? = null, val source: Source? = null,
     val subtitleUrl: String? = null, val subtitleLanguage: String? = null, val subtitleDelayMs: Long = 0L,
-    val ended: Boolean = false
+    val ended: Boolean = false,
+    val subtitleMode: String? = null,
+    val subtitleLabel: String? = null,
+    val subtitleTrackIndex: Int? = null
 ) {
     val key get() = playbackKey(title, episode)
-    val canResume get() = !ended && position >= 1_000L &&
-        (duration == null || duration <= 0 || duration - position >= 60_000L)
+    val isWatched get() = ended || isPositionWatched(position, duration)
+    val canResume get() = !isWatched && position >= 1_000L
+    val effectiveSubtitleMode: String?
+        get() = subtitleMode ?: if (!subtitleUrl.isNullOrBlank()) "external" else null
 }
 
 @Serializable
 internal data class RecentChannel(val id: String, val updated: Long)
 
 internal fun latestResumes(progress: List<Resume>): List<Resume> = progress.asSequence()
-    .filter { it.ended || it.position >= 1_000L }
+    .filter { it.isWatched || it.position >= 1_000L }
     .sortedByDescending(Resume::updated)
     .distinctBy { it.title.key }
     .filter(Resume::canResume)
     .toList()
+
+internal fun latestTitleActivity(progress: List<Resume>, titleKey: String): Resume? = progress.asSequence()
+    .filter { it.title.key == titleKey && (it.isWatched || it.position >= 1_000L) }
+    .maxByOrNull(Resume::updated)
+
+internal fun nextEpisodeAfter(episodes: List<Episode>, current: Episode?): Episode? {
+    if (current == null || episodes.isEmpty()) return null
+    val idx = episodes.indexOfFirst { it.id == current.id }
+    if (idx >= 0) return episodes.getOrNull(idx + 1)
+    if (current.season != null && current.number != null) {
+        val byNumber = episodes.indexOfFirst { it.season == current.season && it.number == current.number }
+        if (byNumber >= 0) return episodes.getOrNull(byNumber + 1)
+    }
+    return null
+}
+
+internal fun episodeShortLabel(episode: Episode): String = when {
+    episode.season != null && episode.number != null -> "S${episode.season}, E${episode.number}"
+    episode.number != null -> "E${episode.number}"
+    else -> episode.name
+}
 
 internal data class PlayRequest(val title: Title, val episode: Episode?, val source: Source,
                                 val resume: Long, val token: Long = System.nanoTime())

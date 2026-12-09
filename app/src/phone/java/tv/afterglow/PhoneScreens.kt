@@ -802,16 +802,26 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
     val seasonNumbers = remember(seasons) { seasons.keys.toList() }
     var season by rememberSaveable(title.key) { mutableStateOf<Int?>(null) }
     var expandDescription by rememberSaveable(title.key) { mutableStateOf(false) }
+    val resume = model.continueWatching.firstOrNull { it.title.key == title.key }
+    val lastPlayed = model.latestTitleProgress(title)
+    val first = title.episodes.firstOrNull { (it.season ?: 1) > 0 } ?: title.episodes.firstOrNull()
+    val nextUpEpisode = if (title.kind == Kind.SERIES && resume == null && lastPlayed?.isWatched == true) {
+        nextEpisodeAfter(title.episodes, lastPlayed.episode)
+    } else null
+    val preferredEpisode = resume?.episode ?: nextUpEpisode ?: lastPlayed?.episode
+    val preferredSeason = preferredEpisode?.season?.takeIf { it in seasons }
     val activeSeason = when {
         season == -1 && null in seasons -> null
         season != null && season in seasons -> season
+        preferredSeason != null -> preferredSeason
         else -> seasons.keys.firstOrNull { it != null && it > 0 } ?: seasons.keys.firstOrNull()
     }
-    val resume = model.continueWatching.firstOrNull { it.title.key == title.key }
-    val first = title.episodes.firstOrNull { (it.season ?: 1) > 0 } ?: title.episodes.firstOrNull()
+    val targetEpisode = if (title.kind == Kind.SERIES) (nextUpEpisode ?: first) else null
+    val hasTargetSavedSource = model.hasSavedPlayableSource(title, targetEpisode)
     val action = when {
-        resume != null -> "Resume"
-        title.kind == Kind.MOVIE -> "Choose a source"
+        resume != null -> resume.episode?.let { "Resume ${episodeShortLabel(it)}" } ?: "Resume"
+        title.kind == Kind.MOVIE -> if (hasTargetSavedSource) "Play" else "Choose a source"
+        nextUpEpisode != null -> "Play ${episodeShortLabel(nextUpEpisode)}"
         first != null -> "Play first episode"
         else -> null
     }
@@ -854,7 +864,7 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (resume != null) {
-                        PhoneAction("Resume", TvGlyph.PLAY, primary = true) {
+                        PhoneAction(action ?: "Resume", TvGlyph.PLAY, primary = true) {
                             model.resumePlayback(title, resume, fromBeginning = false)
                         }
                         PhoneAction("Start over", TvGlyph.RETRY) {
@@ -865,7 +875,12 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                         }
                     } else if (action != null) {
                         PhoneAction(action, TvGlyph.PLAY, primary = true) {
-                            model.pickSources(first.takeIf { title.kind == Kind.SERIES })
+                            model.playOrPickSources(title, targetEpisode)
+                        }
+                        if (hasTargetSavedSource) {
+                            PhoneAction("Sources", TvGlyph.GRID) {
+                                model.pickSources(targetEpisode)
+                            }
                         }
                     }
                     PhoneAction(
@@ -933,8 +948,13 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
             val episodes = seasons[activeSeason].orEmpty()
             items(episodes, key = Episode::id) { episode ->
                 Box(Modifier.padding(horizontal = PhoneMargin, vertical = 5.dp)) {
-                    EpisodeRow(title, episode, model.getResume(title, episode)) {
-                        model.pickSources(episode)
+                    EpisodeRow(
+                        title,
+                        episode,
+                        model.getResume(title, episode),
+                        onChooseSource = { model.pickSources(episode) }
+                    ) {
+                        model.playOrPickSources(title, episode)
                     }
                 }
             }
@@ -943,13 +963,26 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
 }
 
 @Composable
-private fun EpisodeRow(title: Title, episode: Episode, resume: Resume?, open: () -> Unit) {
-    Surface(
-        onClick = open,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = Slate,
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+private fun EpisodeRow(
+    title: Title,
+    episode: Episode,
+    resume: Resume?,
+    onChooseSource: (() -> Unit)? = null,
+    open: () -> Unit
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Slate, shape)
+            .border(1.dp, Color.White.copy(alpha = 0.08f), shape)
+            .combinedClickable(
+                role = Role.Button,
+                onLongClick = onChooseSource,
+                onLongClickLabel = "Choose source",
+                onClick = open
+            )
     ) {
         Row(
             Modifier.fillMaxWidth().padding(10.dp),
@@ -961,13 +994,15 @@ private fun EpisodeRow(title: Title, episode: Episode, resume: Resume?, open: ()
                     .width(124.dp)
                     .aspectRatio(16f / 9f)
                     .clip(RoundedCornerShape(10.dp))
+                    .background(Ink)
             ) {
-                Prism(Modifier.matchParentSize())
-                Artwork(episode.thumbnail.ifBlank { title.backdrop }, title.allowHttp, Modifier.matchParentSize())
+                val thumb = episode.thumbnail.ifBlank { title.backdrop }
+                if (thumb.isBlank()) Prism(Modifier.matchParentSize())
+                else Artwork(thumb, title.allowHttp, Modifier.matchParentSize())
                 Box(Modifier.matchParentSize().background(EpisodeCardGradient))
-                if (resume != null && (resume.ended || resume.canResume)) {
+                if (resume != null && (resume.isWatched || resume.canResume)) {
                     val fraction = when {
-                        resume.ended -> 1f
+                        resume.isWatched -> 1f
                         resume.duration != null && resume.duration > 0 ->
                             (resume.position.toDouble() / resume.duration).toFloat().coerceIn(0.04f, 1f)
                         else -> 0f
@@ -984,7 +1019,7 @@ private fun EpisodeRow(title: Title, episode: Episode, resume: Resume?, open: ()
                                 Modifier
                                     .fillMaxWidth(fraction)
                                     .fillMaxHeight()
-                                    .background(if (resume.ended) Fog else Porcelain)
+                                    .background(if (resume.isWatched) Glacier else Porcelain)
                             )
                         }
                     }
@@ -1003,7 +1038,13 @@ private fun EpisodeRow(title: Title, episode: Episode, resume: Resume?, open: ()
                 )
                 when {
                     resume == null -> Unit
-                    resume.ended -> Muted("Watched", size = 11, maxLines = 1)
+                    resume.isWatched -> Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Glyph(TvGlyph.CHECK, Glacier, Modifier.size(12.dp))
+                        Muted("Watched", size = 11, maxLines = 1)
+                    }
                     resume.canResume -> {
                         val total = resume.duration?.takeIf { it > 0 }
                         val remainingMin = total?.let { ((it - resume.position).coerceAtLeast(0L)) / 60_000L }

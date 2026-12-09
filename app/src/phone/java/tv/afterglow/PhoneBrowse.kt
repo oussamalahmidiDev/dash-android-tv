@@ -130,7 +130,7 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
                                     removal = null
                                     model.removeFromContinueWatching(resume.title)
                                 },
-                                open = { model.open(resume.title) }
+                                open = { model.openContinueWatching(resume) }
                             )
                         }
                         if (progress.size > 6) {
@@ -504,6 +504,7 @@ private fun ArtworkCard(
             .size(width, height)
             .favoriteState(favorite)
             .clip(shape)
+            .background(Slate, shape)
             .border(1.dp, CardBorder, shape)
             .combinedClickable(
                 role = Role.Button,
@@ -512,14 +513,17 @@ private fun ArtworkCard(
                 onClick = open
             )
     ) {
-        Prism(Modifier.fillMaxSize(), Fog.copy(alpha = 0.65f))
-        Artwork(
-            artwork,
-            title.allowHttp,
-            if (title.kind == Kind.LIVE) Modifier.align(Alignment.TopCenter).padding(8.dp).fillMaxSize(.63f)
-            else Modifier.fillMaxSize(),
-            if (title.kind == Kind.LIVE) ContentScale.Fit else ContentScale.Crop
-        )
+        if (artwork.isBlank()) {
+            Prism(Modifier.fillMaxSize(), Fog.copy(alpha = 0.65f))
+        } else {
+            Artwork(
+                artwork,
+                title.allowHttp,
+                if (title.kind == Kind.LIVE) Modifier.align(Alignment.TopCenter).padding(8.dp).fillMaxSize(.63f)
+                else Modifier.fillMaxSize(),
+                if (title.kind == Kind.LIVE) ContentScale.Fit else ContentScale.Crop
+            )
+        }
         Box(Modifier.fillMaxSize().background(CardGradient))
         content()
         if (favorite?.isFavorite == true) {
@@ -633,7 +637,7 @@ internal fun ContinueScreen(progress: List<Resume>, model: AfterglowViewModel) {
                         removal = null
                         model.removeFromContinueWatching(resume.title)
                     },
-                    open = { model.open(resume.title) }
+                    open = { model.openContinueWatching(resume) }
                 )
             }
         }

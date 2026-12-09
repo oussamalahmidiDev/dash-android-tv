@@ -1,6 +1,7 @@
 package tv.afterglow
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -44,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -143,7 +145,7 @@ internal fun LiveScreen(model: AfterglowViewModel) {
                         Action("Browse all channels", TvGlyph.GRID, "live/browse-all") { enterGroup(null) }
                     }
                 }
-                items(visible, key = Title::key) { channel ->
+                items(visible, key = Title::key, contentType = { "channel" }) { channel ->
                     val entry = local.entryIndex[channel.id.removePrefix("iptv:")]
                     val guide = local.schedule[entry?.channelId].orEmpty()
                     val current = guide.lastOrNull { it.start <= now && it.end > now }
@@ -420,6 +422,26 @@ internal fun SettingsScreen(
                             }
                         }
                     }
+                    item("playback-audio-lang-title") {
+                        Spacer(Modifier.height(4.dp))
+                        Heading("Default audio language", size = 23)
+                        Muted("Automatically select an embedded audio track matching this language when available.")
+                    }
+                    item("playback-audio-lang-actions") {
+                        val audioLangs = listOf("Auto", "English", "French", "Spanish", "German", "Arabic", "Japanese")
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            audioLangs.forEach { lang ->
+                                val selected = model.defaultAudioLanguage.equals(lang, ignoreCase = true)
+                                Action(lang, if (selected) TvGlyph.CHECK else TvGlyph.AUDIO_TRACKS, "settings/audio-lang/$lang",
+                                    primary = selected) {
+                                    model.updateDefaultAudioLanguage(lang)
+                                }
+                            }
+                        }
+                    }
                     item("playback-quality-title") {
                         Spacer(Modifier.height(4.dp))
                         Heading("Preferred quality", size = 23)
@@ -477,6 +499,23 @@ internal fun SettingsScreen(
                             Action("AVR Passthrough", if (model.audioPassthrough) TvGlyph.CHECK else TvGlyph.AUDIO_TRACKS,
                                 "settings/audio-passthrough", primary = model.audioPassthrough) {
                                 model.updateAudioPassthrough(true)
+                            }
+                        }
+                    }
+                    item("auto-fallback-title") {
+                        Spacer(Modifier.height(4.dp))
+                        Heading("Source failover", size = 23)
+                        Muted("Automatically switch to the next available source if a stream fails to start.")
+                    }
+                    item("auto-fallback-actions") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Action("Manual", if (!model.autoFallbackSource) TvGlyph.CHECK else TvGlyph.GRID,
+                                "settings/fallback-off", primary = !model.autoFallbackSource) {
+                                model.updateAutoFallbackSource(false)
+                            }
+                            Action("Auto-try next source", if (model.autoFallbackSource) TvGlyph.CHECK else TvGlyph.SKIP_NEXT,
+                                "settings/fallback-on", primary = model.autoFallbackSource) {
+                                model.updateAutoFallbackSource(true)
                             }
                         }
                     }
@@ -592,19 +631,39 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
     val seasonRowFocus = remember { FocusRequester() }
     val episodesListFocus = remember { FocusRequester() }
     var season by rememberSaveable(title.key) { mutableStateOf<Int?>(null) }
+    val resume = model.continueWatching.firstOrNull { it.title.key == title.key }
+    val lastPlayed = model.latestTitleProgress(title)
+    val first = title.episodes.firstOrNull { (it.season ?: 1) > 0 } ?: title.episodes.firstOrNull()
+    val nextUpEpisode = if (title.kind == Kind.SERIES && resume == null && lastPlayed?.isWatched == true) {
+        nextEpisodeAfter(title.episodes, lastPlayed.episode)
+    } else null
+    val preferredEpisode = resume?.episode ?: nextUpEpisode ?: lastPlayed?.episode
+    val preferredSeason = preferredEpisode?.season?.takeIf { it in seasons }
     val activeSeason = when {
         season == -1 && null in seasons -> null
         season != null && season in seasons -> season
+        preferredSeason != null -> preferredSeason
         else -> seasons.keys.firstOrNull { it != null && it > 0 } ?: seasons.keys.firstOrNull()
     }
-    val resume = model.continueWatching.firstOrNull { it.title.key == title.key }
-    val first = title.episodes.firstOrNull { (it.season ?: 1) > 0 } ?: title.episodes.firstOrNull()
+    val targetEpisode = if (title.kind == Kind.SERIES) (nextUpEpisode ?: first) else null
+    val hasTargetSavedSource = model.hasSavedPlayableSource(title, targetEpisode)
+    val resumeRemainingMin = resume?.duration?.takeIf { it > 0L }?.let { total ->
+        ((total - resume.position).coerceAtLeast(0L) / 60_000L).takeIf { it > 0L }
+    }
     val action = when {
-        resume != null -> "Resume"
-        title.kind == Kind.MOVIE -> "Choose a source"
+        resume != null -> {
+            val base = resume.episode?.let { ep ->
+                val tag = listOfNotNull(ep.season?.let { "S$it" }, ep.number?.let { "E$it" }).joinToString(" ")
+                if (tag.isNotBlank()) "Resume $tag" else "Resume ${episodeShortLabel(ep)}"
+            } ?: "Resume"
+            if (resumeRemainingMin != null) "$base · ${resumeRemainingMin}m left" else base
+        }
+        title.kind == Kind.MOVIE -> if (hasTargetSavedSource) "Play" else "Choose a source"
+        nextUpEpisode != null -> "Play ${episodeShortLabel(nextUpEpisode)}"
         first != null -> "Play first episode"
         else -> null
     }
+    var episodeMenuTarget by remember { mutableStateOf<Episode?>(null) }
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     var overviewHasFocus by remember { mutableStateOf(false) }
@@ -650,7 +709,7 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             if (resume != null) {
-                                ExpandingIconAction(TvGlyph.PLAY, "Resume", "detail/resume", preferred = true) {
+                                ExpandingIconAction(TvGlyph.PLAY, action ?: "Resume", "detail/resume", preferred = true) {
                                     model.resumePlayback(title, resume, fromBeginning = false)
                                 }
                                 ExpandingIconAction(TvGlyph.RETRY, "Start from beginning", "detail/restart") {
@@ -661,7 +720,12 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                                 }
                             } else if (action != null) {
                                 ExpandingIconAction(TvGlyph.PLAY, action, "detail/watch", preferred = true) {
-                                    model.pickSources(first.takeIf { title.kind == Kind.SERIES })
+                                    model.playOrPickSources(title, targetEpisode)
+                                }
+                                if (hasTargetSavedSource) {
+                                    ExpandingIconAction(TvGlyph.GRID, "Start with different source", "detail/sources") {
+                                        model.pickSources(targetEpisode)
+                                    }
                                 }
                             }
                             SpotlightFavorite(favorite, "detail/favorite") { model.toggleFavorite(title) }
@@ -689,25 +753,52 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                         } else {
                             LazyRow(
                                 Modifier.focusRequester(seasonRowFocus).focusRestorer().focusGroup(),
-                                contentPadding = PaddingValues(horizontal = BrowseRail, vertical = 9.dp),
+                                contentPadding = PaddingValues(horizontal = BrowseRail, vertical = 10.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 items(seasonNumbers, key = { it ?: -1 }) { number ->
+                                    val isSelected = number == activeSeason
                                     Box(Modifier.onRemoteDown { episodesListFocus.tryFocus() }) {
-                                        Action(seasonLabel(number), TvGlyph.SERIES, "detail/season/$number",
-                                            primary = number == activeSeason) { season = number ?: -1 }
+                                        RemoteButton(
+                                            id = "detail/season/$number",
+                                            radius = 20,
+                                            onClick = { season = number ?: -1 }
+                                        ) { focused ->
+                                            val active = focused || isSelected
+                                            Text(
+                                                seasonLabel(number),
+                                                color = if (active) Ink else Porcelain,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier
+                                                    .background(if (active) Porcelain else Slate, RoundedCornerShape(20.dp))
+                                                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                         val episodes = seasons[activeSeason].orEmpty()
                         if (episodes.isNotEmpty()) key(activeSeason) {
-                            ShelfStrip(14.dp, Modifier.focusRequester(episodesListFocus).focusRestorer()) {
-                                items(episodes, key = Episode::id) { episode ->
-                                    EpisodeCard(title, episode, episodeWidth,
+                            val initialEpisodeIndex = remember(episodes, preferredEpisode?.id) {
+                                val target = preferredEpisode ?: return@remember 0
+                                val idx = episodes.indexOfFirst {
+                                    it.id == target.id || (target.season != null && target.number != null &&
+                                        it.season == target.season && it.number == target.number)
+                                }
+                                idx.coerceAtLeast(0)
+                            }
+                            val episodesRowState = rememberLazyListState(initialFirstVisibleItemIndex = initialEpisodeIndex)
+                            ShelfStrip(14.dp, Modifier.focusRequester(episodesListFocus).focusRestorer(), state = episodesRowState) {
+                                items(episodes, key = Episode::id, contentType = { "episode" }) { episode ->
+                                    EpisodeCard(
+                                        title, episode, episodeWidth,
                                         model.getResume(title, episode),
-                                        Modifier.focusProperties { if (seasons.size > 1) up = seasonRowFocus }) {
-                                        model.pickSources(episode)
+                                        Modifier.focusProperties { if (seasons.size > 1) up = seasonRowFocus },
+                                        onLongPress = { episodeMenuTarget = episode }
+                                    ) {
+                                        model.playOrPickSources(title, episode)
                                     }
                                 }
                             }
@@ -716,20 +807,62 @@ internal fun DetailScreen(detail: Details, model: AfterglowViewModel) {
                 }
             }
         }
+        episodeMenuTarget?.let { ep ->
+            val epResume = model.getResume(title, ep)
+            CardActionMenu(
+                title = title,
+                episode = ep,
+                resume = epResume,
+                isFavorite = favorite,
+                inContinueWatching = false,
+                onPlay = {
+                    episodeMenuTarget = null
+                    model.playOrPickSources(title, ep)
+                },
+                onPlayFromBeginning = {
+                    episodeMenuTarget = null
+                    model.playOrPickSources(title, ep, fromBeginning = true)
+                },
+                onChooseSource = {
+                    episodeMenuTarget = null
+                    model.pickSources(ep)
+                },
+                onToggleFavorite = null,
+                onToggleWatched = {
+                    episodeMenuTarget = null
+                    if (epResume?.isWatched == true) model.markUnwatched(title, ep)
+                    else model.markWatched(title, ep)
+                },
+                onRemoveContinue = null,
+                onDismiss = { episodeMenuTarget = null }
+            )
+        }
     }
 }
 
 @Composable
 private fun EpisodeCard(
     title: Title, episode: Episode, width: androidx.compose.ui.unit.Dp, resume: Resume?,
-    modifier: Modifier = Modifier, open: () -> Unit
+    modifier: Modifier = Modifier, onLongPress: (() -> Unit)? = null, open: () -> Unit
 ) {
     RemoteButton("detail/episode/${episode.id}", modifier.width(width), radius = 13,
-        focusBorderColor = Porcelain.copy(alpha = 0.85f), onClick = open) {
-        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9)) {
-            Prism(Modifier.matchParentSize())
-            Artwork(episode.thumbnail.ifBlank { title.backdrop }, title.allowHttp, Modifier.matchParentSize())
+        focusBorderColor = Porcelain.copy(alpha = 0.85f),
+        onLongClick = onLongPress, onLongClickLabel = "Episode options", onClick = open) {
+        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9).background(Slate)) {
+            val thumb = episode.thumbnail.ifBlank { title.backdrop }
+            if (thumb.isBlank()) Prism(Modifier.matchParentSize())
+            else Artwork(thumb, title.allowHttp, Modifier.matchParentSize())
             Box(Modifier.matchParentSize().background(EpisodeCardGradient))
+            if (resume?.isWatched == true) {
+                Box(
+                    Modifier.align(Alignment.TopEnd).padding(8.dp).size(22.dp)
+                        .background(Ink.copy(alpha = 0.88f), CircleShape)
+                        .border(1.dp, Porcelain.copy(alpha = 0.35f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Glyph(TvGlyph.CHECK, Porcelain, Modifier.size(13.dp))
+                }
+            }
             Column(
                 Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp)
@@ -745,7 +878,7 @@ private fun EpisodeCard(
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                         when {
                             resume == null -> Unit
-                            resume.ended -> Muted("Watched", size = 11, maxLines = 1)
+                            resume.isWatched -> Muted("Watched", size = 11, maxLines = 1)
                             resume.canResume -> {
                                 val total = resume.duration?.takeIf { it > 0 }
                                 val remainingMin = total?.let { ((it - resume.position).coerceAtLeast(0L)) / 60_000L }
@@ -756,9 +889,9 @@ private fun EpisodeCard(
                     }
                     Glyph(TvGlyph.PLAY, Porcelain, Modifier.size(14.dp))
                 }
-                if (resume != null && (resume.ended || resume.canResume)) {
+                if (resume != null && (resume.isWatched || resume.canResume)) {
                     val fraction = when {
-                        resume.ended -> 1f
+                        resume.isWatched -> 1f
                         resume.duration != null && resume.duration > 0 ->
                             (resume.position.toDouble() / resume.duration).toFloat().coerceIn(0.03f, 1f)
                         else -> 0f
@@ -766,7 +899,7 @@ private fun EpisodeCard(
                     if (fraction > 0f) {
                         Box(Modifier.fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = .24f), RoundedCornerShape(2.dp))) {
                             Box(Modifier.fillMaxWidth(fraction).fillMaxHeight()
-                                .background(if (resume.ended) Fog else Porcelain, RoundedCornerShape(2.dp)))
+                                .background(if (resume.isWatched) Porcelain.copy(alpha = 0.72f) else Porcelain, RoundedCornerShape(2.dp)))
                         }
                     }
                 }
@@ -801,6 +934,12 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
         if (!showTabs || currentTab == "All") detail.sources
         else detail.sources.filter { it.provider.equals(currentTab, ignoreCase = true) }
     }
+    val lastUsedSource = remember(title, detail.episode, model.p2p) {
+        model.savedPlayableSource(title, detail.episode)
+    }
+    val lastUsedIndex = remember(filteredSources, lastUsedSource) {
+        filteredSources.indexOfFirst { it.matchesSavedSource(lastUsedSource) }
+    }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Ink)) {
         val columns = if (maxWidth >= 900.dp) 3 else 2
@@ -811,9 +950,9 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
             item("source-header") {
                 IconAction(TvGlyph.BACK, "Back", "detail/back",
                     preferred = detail.findingSources && detail.sources.isEmpty(), onClick = model::backFromDetails)
-                Spacer(Modifier.height(19.dp))
+                Spacer(Modifier.height(14.dp))
+                SpotlightTitle(title, compact = true)
                 SpotlightMetadata(title)
-                Heading(title.name, size = 40)
             }
             item("source-heading") {
                 Heading(detail.episode?.name?.let { "Sources for $it" } ?: "Choose a source")
@@ -890,19 +1029,21 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
                     Muted("No sources available from $currentTab.")
                 }
             }
-            items(chunked, key = { row -> currentTab + "_" + row.first().value.provider + "_" + row.first().value.label + "_" + row.first().index }) { row ->
+            items(chunked, key = { row -> currentTab + "_" + row.first().value.provider + "_" + row.first().value.label + "_" + row.first().index }, contentType = { "source-row" }) { row ->
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     for ((index, source) in row) {
                         Box(Modifier.weight(1f)) {
+                            val isLastUsed = index == lastUsedIndex
                             SourceGridCard(
                                 id = "detail/source/$currentTab/$index",
                                 source = source,
                                 p2p = model.p2p,
-                                preferred = index == 0 && !showTabs,
+                                preferred = !showTabs && if (lastUsedIndex >= 0) isLastUsed else index == 0,
                                 matchesQuality = sourceQuality(source)?.equals(model.defaultQuality, ignoreCase = true) == true,
+                                isLastUsed = isLastUsed,
                                 onInspect = { inspectedSource = source },
                                 onClick = { model.selectSource(source) }
                             )
@@ -936,92 +1077,182 @@ private fun SourcePicker(detail: Details, model: AfterglowViewModel) {
 @Composable
 private fun SourceGridCard(
     id: String, source: Source, p2p: Boolean, preferred: Boolean = false, matchesQuality: Boolean = false,
-    onInspect: () -> Unit, onClick: () -> Unit
+    isLastUsed: Boolean = false, onInspect: () -> Unit, onClick: () -> Unit
 ) {
     val transport = if (source.url != null) "Direct" else if (p2p) "Torrent" else "Torrent off"
     val disabledTorrent = source.url == null && !p2p
-    val description = source.description.trim()
+    val seeds = remember(source) { source.seedCount() }
+    val size = remember(source) { source.fileSize() }
+    val origin = remember(source) { source.originName() }
+    val cardShape = RoundedCornerShape(14.dp)
     RemoteButton(id, Modifier.fillMaxWidth(), preferred = preferred, radius = 14,
         onLongClick = onInspect, onLongClickLabel = "Source details", onClick = onClick) { focused ->
         val tint = if (focused) Ink else Porcelain
         val mutedTint = if (focused) Ink.copy(alpha = 0.72f) else Fog
-        Column(
+        val chipBg = if (focused) Ink.copy(alpha = 0.12f) else Porcelain.copy(alpha = 0.14f)
+        Box(
             Modifier.fillMaxWidth()
-                .background(if (focused) Porcelain else Slate, RoundedCornerShape(14.dp))
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp)
+                .background(if (focused) Porcelain else Slate, cardShape)
+                .then(
+                    if (isLastUsed && !focused) Modifier.border(1.dp, Porcelain.copy(alpha = 0.28f), cardShape)
+                    else Modifier
+                )
         ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            if (isLastUsed) {
+                Box(
+                    Modifier.align(Alignment.CenterStart)
+                        .padding(start = 5.dp, top = 12.dp, bottom = 12.dp)
+                        .width(3.dp)
+                        .height(34.dp)
+                        .background(
+                            if (focused) Ink.copy(alpha = 0.45f) else Porcelain.copy(alpha = 0.88f),
+                            RoundedCornerShape(2.dp)
+                        )
+                )
+            }
+            Column(
+                Modifier.fillMaxWidth()
+                    .padding(
+                        start = if (isLastUsed) 16.dp else 14.dp,
+                        end = 14.dp,
+                        top = 12.dp,
+                        bottom = 12.dp
+                    ),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
-                    Modifier.weight(1f),
+                    Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    SourceHealthDot(source, focused)
-                    Box(
-                        Modifier.background(
-                            if (focused) Ink.copy(alpha = 0.12f) else Porcelain.copy(alpha = 0.14f),
-                            RoundedCornerShape(6.dp)
-                        ).padding(horizontal = 6.dp, vertical = 2.dp)
+                    Row(
+                        Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            transport,
-                            color = if (focused) Ink else Porcelain,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    if (matchesQuality) {
+                        SourceHealthDot(source, focused)
                         Box(
-                            Modifier.background(
-                                if (focused) Ink.copy(alpha = 0.12f) else Porcelain.copy(alpha = 0.14f),
-                                RoundedCornerShape(6.dp)
-                            ).padding(horizontal = 6.dp, vertical = 2.dp)
+                            Modifier.background(chipBg, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                "Preferred",
-                                color = if (focused) Ink else Porcelain,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold
+                                transport,
+                                color = tint,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (matchesQuality) {
+                            Glyph(
+                                TvGlyph.STAR_FILLED,
+                                if (focused) Ink else Porcelain.copy(alpha = 0.90f),
+                                Modifier.size(13.dp)
                             )
                         }
                     }
-                    Text(
-                        source.provider,
-                        color = mutedTint,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (isLastUsed) {
+                        Row(
+                            Modifier.background(chipBg, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Glyph(TvGlyph.CLOCK, tint, Modifier.size(11.dp))
+                            Text(
+                                "Last used",
+                                color = tint,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    } else {
+                        Glyph(
+                            if (disabledTorrent) TvGlyph.SETTINGS else TvGlyph.PLAY,
+                            tint,
+                            Modifier.size(16.dp)
+                        )
+                    }
                 }
-                Glyph(
-                    if (disabledTorrent) TvGlyph.SETTINGS else TvGlyph.PLAY,
-                    tint,
-                    Modifier.size(16.dp)
-                )
-            }
-            Text(
-                source.label,
-                color = tint,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (description.isNotBlank()) {
                 Text(
-                    description,
-                    color = mutedTint,
-                    fontSize = 12.sp,
-                    lineHeight = 15.sp,
-                    maxLines = 2,
+                    source.label,
+                    color = tint,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                val hasMeta = seeds != null || size != null || origin != null
+                if (hasMeta) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        if (seeds != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Glyph(TvGlyph.PEERS, mutedTint, Modifier.size(12.dp))
+                                Text(
+                                    "$seeds",
+                                    color = mutedTint,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        if (size != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Glyph(TvGlyph.STORAGE, mutedTint, Modifier.size(12.dp))
+                                Text(
+                                    size,
+                                    color = mutedTint,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        if (origin != null) {
+                            Row(
+                                Modifier.weight(1f, fill = false),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Glyph(TvGlyph.SERVER, mutedTint, Modifier.size(12.dp))
+                                Text(
+                                    origin,
+                                    color = mutedTint,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                } else if (source.provider.isNotBlank() && !source.label.contains(source.provider, ignoreCase = true)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Glyph(TvGlyph.SERVER, mutedTint, Modifier.size(12.dp))
+                        Text(
+                            source.provider,
+                            color = mutedTint,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
         }
     }

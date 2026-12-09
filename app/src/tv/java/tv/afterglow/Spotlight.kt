@@ -1,5 +1,8 @@
 package tv.afterglow
 
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.BringIntoViewSpec
@@ -29,6 +32,41 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+private val SmoothScrollSpring: AnimationSpec<Float> = spring(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = 240f
+)
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun rememberSmoothBringIntoViewSpec(
+    leadingInset: Dp = 36.dp,
+    trailingInset: Dp = 56.dp
+): BringIntoViewSpec {
+    val density = LocalDensity.current
+    val leadPx = with(density) { leadingInset.toPx() }
+    val trailPx = with(density) { trailingInset.toPx() }
+    return remember(leadPx, trailPx) {
+        object : BringIntoViewSpec {
+            @Suppress("OVERRIDE_DEPRECATION")
+            override val scrollAnimationSpec: AnimationSpec<Float> = SmoothScrollSpring
+
+            override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
+                val end = offset + size
+                val safeLead = leadPx.coerceAtMost((containerSize - size).coerceAtLeast(0f) * 0.4f)
+                val safeTrail = trailPx.coerceAtMost((containerSize - size).coerceAtLeast(0f) * 0.5f)
+                val endLimit = containerSize - safeTrail
+                return when {
+                    offset < safeLead && end > endLimit -> 0f
+                    offset < safeLead -> offset - safeLead
+                    end > endLimit -> end - endLimit
+                    else -> 0f
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun SpotlightColumn(
@@ -38,22 +76,7 @@ internal fun SpotlightColumn(
     state: LazyListState = rememberLazyListState(),
     content: LazyListScope.() -> Unit
 ) {
-    val top = with(LocalDensity.current) { topInset.toPx() }
-    val bottom = with(LocalDensity.current) { bottomInset.toPx() }
-    val keepVisible = remember(top, bottom) {
-        object : BringIntoViewSpec {
-            override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
-                val end = offset + size
-                val bottomLimit = containerSize - bottom
-                return when {
-                    offset < top && end > bottomLimit -> 0f
-                    offset < top -> offset - top
-                    end > bottomLimit -> end - bottomLimit
-                    else -> 0f
-                }
-            }
-        }
-    }
+    val keepVisible = rememberSmoothBringIntoViewSpec(leadingInset = topInset, trailingInset = bottomInset)
     CompositionLocalProvider(LocalBringIntoViewSpec provides keepVisible) {
         LazyColumn(state = state, contentPadding = contentPadding, content = content)
     }
@@ -66,7 +89,7 @@ internal fun FeaturedCarousel(model: AfterglowViewModel, titles: List<Title>, he
     val initial = titles[index]
     var title by remember(initial) { mutableStateOf(initial) }
     LaunchedEffect(initial) {
-        if (initial.provider == cinemetaDefault.name && initial.logo.isBlank()) {
+        if (!initial.iptv && initial.logo.isBlank()) {
             title = model.featuredDetails(initial)
         }
     }
@@ -112,9 +135,9 @@ internal fun SpotlightTitle(title: Title, compact: Boolean = false) {
     var logoReady by remember(title.logo) { mutableStateOf(false) }
     Box(Modifier.fillMaxWidth().height(if (compact) 76.dp else 98.dp), contentAlignment = Alignment.BottomStart) {
         if (title.logo.isNotBlank()) {
-            Artwork(title.logo, title.allowHttp, Modifier.fillMaxHeight().widthIn(max = 325.dp).fillMaxWidth(.94f)
+            Artwork(title.logo, title.allowHttp, Modifier.fillMaxHeight().widthIn(max = 360.dp).fillMaxWidth(.94f)
                 .semantics { if (logoReady) { heading(); contentDescription = title.name } },
-                ContentScale.Fit, Alignment.BottomStart, ColorFilter.tint(Porcelain), onLoaded = { logoReady = true })
+                ContentScale.Fit, Alignment.BottomStart, colorFilter = null, onLoaded = { logoReady = true })
         }
         if (!logoReady) Text(title.name, Modifier.semantics { heading() }, color = Porcelain,
             fontSize = if (compact) 35.sp else 46.sp, lineHeight = if (compact) 37.sp else 48.sp,

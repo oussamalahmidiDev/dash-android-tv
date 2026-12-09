@@ -7,15 +7,18 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.WindowManager
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
@@ -32,6 +35,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -126,7 +130,30 @@ internal fun PlaybackScreen(
     val selection = remember(activeSource, retry) { Channel<TorrentVideo>(capacity = 1) }
     var engine by remember { mutableStateOf<TorrentEngine?>(null) }
     var resumePosition by remember(request.token) { mutableLongStateOf(request.resume) }
+    val triedSources = remember(request.title.key, request.episode?.id) { mutableStateListOf<Source>() }
+    var autoFallbacksUsed by remember(request.title.key, request.episode?.id) { mutableIntStateOf(0) }
     val stop = { engine?.cancel(); onExit() }
+    val nextFallback = if (request.title.kind != Kind.LIVE) {
+        model.nextFallbackSource(activeSource, triedSources.toList())
+    } else null
+
+    LaunchedEffect(problem, model.playerSources, model.loadingPlayerSources, model.autoFallbackSource) {
+        if (problem != null && request.title.kind != Kind.LIVE) {
+            if (triedSources.none { it.matchesSavedSource(activeSource) }) {
+                triedSources.add(activeSource)
+            }
+            if (model.playerSources.isEmpty() && !model.loadingPlayerSources) {
+                model.loadSourcesForPlayer(request.title, request.episode)
+            } else if (model.autoFallbackSource && autoFallbacksUsed < 4) {
+                val candidate = model.nextFallbackSource(activeSource, triedSources.toList())
+                if (candidate != null) {
+                    autoFallbacksUsed++
+                    triedSources.add(candidate)
+                    model.switchPlayerSource(candidate, resumePosition)
+                }
+            }
+        }
+    }
     BackHandler(enabled = prepared == null && !minimized) {
         if (problem == null) minimize() else stop()
     }
@@ -139,7 +166,9 @@ internal fun PlaybackScreen(
         problem = null
         try {
             if (activeSource.url != null) {
-                prepared = withContext(Dispatchers.IO) { direct(context, activeSource) }
+                prepared = withContext(Dispatchers.IO) {
+                    direct(context, activeSource, useCache = request.title.kind != Kind.LIVE)
+                }
             } else {
                 TorrentEngine.exclusive.withLock {
                     // Assignment inside the IO block keeps a reference available for cancellation.
@@ -153,7 +182,12 @@ internal fun PlaybackScreen(
                         val video = metadata.firstOrNull { it.index == activeSource.fileIndex }
                             ?: metadata.singleOrNull() ?: run {
                                 files = metadata
-                                selection.receive().also { files = emptyList() }
+                                selection.receive().also { chosen ->
+                                    files = emptyList()
+                                    if (activeSource.fileIndex != chosen.index) {
+                                        model.rememberSource(request.title, request.episode, activeSource.copy(fileIndex = chosen.index))
+                                    }
+                                }
                             }
                         prepared = withContext(Dispatchers.IO) { torrentMedia(torrent, video, activeSource) }
                         awaitCancellation()
@@ -191,6 +225,9 @@ internal fun PlaybackScreen(
                     loadSources = { model.loadSourcesForPlayer(request.title, request.episode) },
                     onSwitchSource = { selected -> model.switchPlayerSource(selected, null) },
                     onSwitchSourceAt = model::switchPlayerSource,
+                    triedSources = triedSources,
+                    autoFallbacksUsed = autoFallbacksUsed,
+                    onConsumeAutoFallback = { autoFallbacksUsed++ },
                     model = model,
                     exit = stop, onStarted = onStarted, record = { position, duration, ended ->
                         if (request.title.kind != Kind.LIVE) {
@@ -216,7 +253,7 @@ internal fun PlaybackScreen(
                         Brush.verticalGradient(listOf(Ink.copy(alpha = 0.65f), Color.Transparent, Ink.copy(alpha = 0.85f), Ink))
                     ))
                 }
-                Box(Modifier.align(Alignment.TopStart).padding(start = BrowseRail, top = 27.dp)) {
+                Box(Modifier.align(Alignment.TopStart).padding(start = Rail, top = 27.dp)) {
                     IconAction(TvGlyph.CLOSE, "Close player", "player/prepare/close", preferred = files.isEmpty() && error == null, onClick = stop)
                 }
                 if (files.isNotEmpty()) {
@@ -247,7 +284,16 @@ internal fun PlaybackScreen(
                             Heading(request.episode?.name ?: request.title.name, size = 30)
                             Muted(error, size = 15)
                             Spacer(Modifier.height(4.dp))
-                            Action("Try again", TvGlyph.RETRY, "player/prepare/retry", preferred = true, primary = true) { retry++ }
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Action("Try again", TvGlyph.RETRY, "player/prepare/retry", preferred = nextFallback == null, primary = nextFallback == null) { retry++ }
+                                if (nextFallback != null) {
+                                    Action("Try next source", TvGlyph.SKIP_NEXT, "player/prepare/next-source", preferred = true, primary = true) {
+                                        if (triedSources.none { it.matchesSavedSource(activeSource) }) triedSources.add(activeSource)
+                                        triedSources.add(nextFallback)
+                                        model.switchPlayerSource(nextFallback, resumePosition)
+                                    }
+                                }
+                            }
                         } else {
                             Loading(showSpinner = true)
                         }
@@ -266,6 +312,9 @@ private fun Video(
     sources: List<Source>, loadingSources: Boolean, p2p: Boolean,
     loadSources: () -> Unit, onSwitchSource: (Source) -> Unit,
     onSwitchSourceAt: (Source, Long) -> Unit = { s, _ -> onSwitchSource(s) },
+    triedSources: MutableList<Source>,
+    autoFallbacksUsed: Int,
+    onConsumeAutoFallback: () -> Unit,
     model: AfterglowViewModel,
     exit: () -> Unit, onStarted: () -> Unit,
     record: (Long, Long, Boolean) -> Unit, retry: () -> Unit
@@ -275,11 +324,10 @@ private fun Video(
     val latestRecord by rememberUpdatedState(record)
     val latestStarted by rememberUpdatedState(onStarted)
     val live = request.title.kind == Kind.LIVE
-    val nextEpisode = remember(request.title, request.episode) {
-        val current = request.episode ?: return@remember null
-        val episodes = request.title.episodes
-        val idx = episodes.indexOfFirst { it.id == current.id }
-        if (idx >= 0) episodes.getOrNull(idx + 1) else null
+    val episodesList = model.details?.title?.takeIf { it.key == request.title.key }?.episodes
+        ?.ifEmpty { request.title.episodes } ?: request.title.episodes
+    val nextEpisode = remember(episodesList, request.episode) {
+        nextEpisodeAfter(episodesList, request.episode)
     }
     val hasMultipleLiveChannels = remember(live, model.local) {
         live && model.local.liveTitles.size > 1
@@ -318,6 +366,10 @@ private fun Video(
     var trackType by remember { mutableStateOf<Int?>(null) }
     var showSourcePicker by remember { mutableStateOf(false) }
     var showSubtitlePicker by remember { mutableStateOf(false) }
+    var showSubtitleSyncBar by remember { mutableStateOf(false) }
+    var upNextDismissed by remember(player) { mutableStateOf(false) }
+    var upNextCountdown by remember(player) { mutableIntStateOf(10) }
+    var audioDecisionApplied by remember(player) { mutableStateOf(false) }
     var wasExpanded by remember(player) { mutableStateOf(!minimized) }
     var ended by remember { mutableStateOf(false) }
     var hasPlayed by remember { mutableStateOf(false) }
@@ -329,6 +381,9 @@ private fun Video(
     var focusTimeline by remember { mutableStateOf(false) }
     var focusPlayButton by remember(player) { mutableStateOf(false) }
     var seekPreview by remember(player) { mutableStateOf<Long?>(null) }
+    var seekOriginPosition by remember(player) { mutableLongStateOf(0L) }
+    var pendingSeekTarget by remember(player) { mutableStateOf<Long?>(null) }
+    var pendingSeekAt by remember(player) { mutableLongStateOf(0L) }
     var liveEdgePosition by remember(player) { mutableLongStateOf(0L) }
     val maxSeekTarget = if (live) liveEdgePosition.coerceAtLeast(position) else duration
     val canRewindLive = live && (seekable || player.isCurrentMediaItemSeekable)
@@ -357,11 +412,16 @@ private fun Video(
     }
 
     // Subtitle management
-    var availableSubtitles by remember { mutableStateOf<List<Subtitle>>(emptyList()) }
-    var loadingSubtitles by remember { mutableStateOf(false) }
-    var selectedSubtitleUrl by remember { mutableStateOf<String?>(null) }
-    var activeCues by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
-    var subtitleDelayMs by remember { mutableLongStateOf(0L) }
+    val savedResume = remember(request.token) { model.getResume(request.title, request.episode) }
+    var availableSubtitles by remember(request.token) { mutableStateOf<List<Subtitle>>(emptyList()) }
+    var loadingSubtitles by remember(request.token) { mutableStateOf(false) }
+    var externalSubtitlesLoaded by remember(request.token) { mutableStateOf(false) }
+    var selectedSubtitleUrl by remember(request.token) { mutableStateOf<String?>(null) }
+    var selectedRememberedSubtitle by remember(request.token) { mutableStateOf<Subtitle?>(null) }
+    var activeCues by remember(request.token) { mutableStateOf<List<SubtitleCue>>(emptyList()) }
+    var subtitleDelayMs by remember(request.token) { mutableLongStateOf(savedResume?.subtitleDelayMs ?: 0L) }
+    var subtitleDecisionApplied by remember(request.token) { mutableStateOf(false) }
+    var externalRestoreFailed by remember(request.token) { mutableStateOf(false) }
 
     val embeddedSubtitleOptions = remember(tracks, player.trackSelectionParameters) {
         val type = C.TRACK_TYPE_TEXT
@@ -375,22 +435,24 @@ private fun Video(
                 ?: "Track ${index + 1}"
             val override = TrackSelectionOverride(group.mediaTrackGroup, listOf(track))
             val selected = group.isTrackSelected(track)
-            TrackOption(label, selected, override, language = lang, source = "Embedded")
+            TrackOption(label, selected, override, language = lang, source = "Embedded", trackIndex = index)
         }
     }
-    val selectedEmbeddedTrack = embeddedSubtitleOptions.firstOrNull { it.selected }
 
     val coroutineScope = rememberCoroutineScope()
     var subtitleDownloadJob by remember { mutableStateOf<Job?>(null) }
 
-    fun selectExternalSubtitle(sub: Subtitle) {
+    fun selectExternalSubtitle(sub: Subtitle, persist: Boolean = true, isRememberedRestore: Boolean = false) {
         selectedSubtitleUrl = sub.url
+        selectedRememberedSubtitle = sub
+        subtitleDecisionApplied = true
         subtitleDownloadJob?.cancel()
         val selection = player.trackSelectionParameters.buildUpon()
         selection.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         player.trackSelectionParameters = selection.build()
 
         subtitleDownloadJob = coroutineScope.launch(Dispatchers.IO) {
+            var loaded = false
             try {
                 val req = Request.Builder().url(sub.url).header("User-Agent", "Mozilla/5.0").build()
                 val allowHttp = activeSource.allowHttp || sub.url.startsWith("https://", ignoreCase = true)
@@ -399,9 +461,12 @@ private fun Video(
                         val text = resp.body?.string().orEmpty()
                         if (text.isNotBlank()) {
                             val parsed = parseSubtitles(text)
-                            withContext(Dispatchers.Main) {
-                                if (selectedSubtitleUrl == sub.url) {
-                                    activeCues = parsed
+                            if (parsed.isNotEmpty()) {
+                                loaded = true
+                                withContext(Dispatchers.Main) {
+                                    if (selectedSubtitleUrl == sub.url) {
+                                        activeCues = parsed
+                                    }
                                 }
                             }
                         }
@@ -412,42 +477,96 @@ private fun Video(
             } catch (e: Exception) {
                 Log.e("AfterglowSubtitles", "Failed to download subtitle: ${e.message}")
             }
+            if (!loaded && isRememberedRestore) {
+                withContext(Dispatchers.Main) {
+                    if (selectedSubtitleUrl == sub.url) {
+                        externalRestoreFailed = true
+                    }
+                }
+            }
         }
-        model.record(request, position, duration, false, subtitleUrl = sub.url, subtitleLanguage = sub.language, subtitleDelayMs = subtitleDelayMs)
+        if (persist) {
+            model.saveSubtitlePreference(
+                request,
+                subtitleMode = "external",
+                subtitleUrl = sub.url,
+                subtitleLanguage = sub.language,
+                subtitleLabel = sub.label,
+                subtitleDelayMs = subtitleDelayMs,
+                updateSubtitleSelection = true
+            )
+        }
     }
 
-    fun selectEmbeddedSubtitle(option: TrackOption) {
+    fun selectEmbeddedSubtitle(option: TrackOption, persist: Boolean = true) {
         subtitleDownloadJob?.cancel()
         selectedSubtitleUrl = null
+        selectedRememberedSubtitle = null
         activeCues = emptyList()
+        subtitleDecisionApplied = true
         val selection = player.trackSelectionParameters.buildUpon()
         selection.clearOverridesOfType(C.TRACK_TYPE_TEXT)
         selection.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, option.override == null)
         option.override?.let(selection::setOverrideForType)
         player.trackSelectionParameters = selection.build()
-        model.record(request, position, duration, false, clearSubtitle = true, subtitleDelayMs = subtitleDelayMs)
+        if (persist) {
+            model.saveSubtitlePreference(
+                request,
+                subtitleMode = "embedded",
+                subtitleUrl = null,
+                subtitleLanguage = option.language,
+                subtitleLabel = option.label,
+                subtitleTrackIndex = option.trackIndex,
+                subtitleDelayMs = subtitleDelayMs,
+                updateSubtitleSelection = true
+            )
+        }
     }
 
-    fun disableSubtitles() {
+    fun disableSubtitles(persist: Boolean = true) {
         subtitleDownloadJob?.cancel()
         selectedSubtitleUrl = null
+        selectedRememberedSubtitle = null
         activeCues = emptyList()
+        subtitleDecisionApplied = true
         val selection = player.trackSelectionParameters.buildUpon()
+        selection.clearOverridesOfType(C.TRACK_TYPE_TEXT)
         selection.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         player.trackSelectionParameters = selection.build()
-        model.record(request, position, duration, false, clearSubtitle = true, subtitleDelayMs = subtitleDelayMs)
+        if (persist) {
+            model.saveSubtitlePreference(
+                request,
+                subtitleMode = "off",
+                subtitleUrl = null,
+                subtitleLanguage = null,
+                subtitleLabel = null,
+                subtitleTrackIndex = null,
+                subtitleDelayMs = subtitleDelayMs,
+                updateSubtitleSelection = true
+            )
+        }
     }
 
     fun adjustSubtitleDelay(delta: Long) {
         subtitleDelayMs = if (delta == 0L) 0L else (subtitleDelayMs + delta).coerceIn(-30_000L, 30_000L)
-        model.record(request, position, duration, false, subtitleDelayMs = subtitleDelayMs)
+        model.saveSubtitlePreference(request, subtitleDelayMs = subtitleDelayMs)
     }
 
     LaunchedEffect(request.token) {
-        val resume = model.getResume(request.title, request.episode)
-        if (resume != null) {
-            subtitleDelayMs = resume.subtitleDelayMs
-            selectedSubtitleUrl = resume.subtitleUrl
+        val savedMode = savedResume?.effectiveSubtitleMode
+        when (savedMode) {
+            "off" -> disableSubtitles(persist = false)
+            "external" -> {
+                val rememberedUrl = savedResume.subtitleUrl
+                if (!rememberedUrl.isNullOrBlank()) {
+                    val directSub = Subtitle(
+                        url = rememberedUrl,
+                        language = savedResume.subtitleLanguage ?: "und",
+                        label = savedResume.subtitleLabel.orEmpty()
+                    )
+                    selectExternalSubtitle(directSub, persist = false, isRememberedRestore = true)
+                }
+            }
         }
         loadingSubtitles = true
         val fetched = withContext(Dispatchers.IO) {
@@ -455,38 +574,141 @@ private fun Video(
         }
         availableSubtitles = fetched
         loadingSubtitles = false
+        externalSubtitlesLoaded = true
+    }
 
-        val allAvailable = (activeSource.subtitles + fetched).distinctBy { it.url }
-        val rememberedUrl = resume?.subtitleUrl
-        if (!rememberedUrl.isNullOrBlank()) {
-            val matching = allAvailable.firstOrNull { it.url == rememberedUrl }
-            if (matching != null) {
-                selectExternalSubtitle(matching)
+    LaunchedEffect(tracks, stage, externalSubtitlesLoaded, externalRestoreFailed, subtitleDecisionApplied) {
+        val tracksReady = stage == Player.STATE_READY || tracks.groups.isNotEmpty()
+        if (!tracksReady) return@LaunchedEffect
+        val savedMode = savedResume?.effectiveSubtitleMode
+        if (savedMode == "off") {
+            if (!player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) {
+                disableSubtitles(persist = false)
             }
-        } else if (model.defaultSubtitleLanguage != "Off") {
-            val preferredLang = model.defaultSubtitleLanguage
-            val matching = allAvailable.firstOrNull {
-                normalizeLanguage(it.language).equals(preferredLang, ignoreCase = true)
+            return@LaunchedEffect
+        }
+        if (savedMode == "external") {
+            if (!externalRestoreFailed) return@LaunchedEffect
+            if (!externalSubtitlesLoaded) return@LaunchedEffect
+            val allExternal = (activeSource.subtitles + availableSubtitles).distinctBy { it.url }
+            val fallback = savedResume.subtitleLabel?.takeIf(String::isNotBlank)?.let { label ->
+                allExternal.firstOrNull { it.label.equals(label, ignoreCase = true) }
+            } ?: savedResume.subtitleLanguage?.let { lang ->
+                findMatchingExternalSubtitle(allExternal, lang)
             }
-            if (matching != null) {
-                selectExternalSubtitle(matching)
+            externalRestoreFailed = false
+            if (fallback != null && fallback.url != selectedSubtitleUrl) {
+                selectExternalSubtitle(fallback, persist = false)
+            }
+            return@LaunchedEffect
+        }
+        if (subtitleDecisionApplied) return@LaunchedEffect
+        if (savedMode == "embedded") {
+            val matched = findRememberedEmbeddedTrack(
+                embeddedSubtitleOptions,
+                savedResume.subtitleLabel,
+                savedResume.subtitleLanguage,
+                savedResume.subtitleTrackIndex
+            )
+            if (matched != null) {
+                selectEmbeddedSubtitle(matched, persist = false)
+                return@LaunchedEffect
+            }
+        }
+        val preferredLang = model.defaultSubtitleLanguage
+        if (preferredLang.equals("Off", ignoreCase = true)) {
+            disableSubtitles(persist = false)
+            return@LaunchedEffect
+        }
+        // Prefer an embedded subtitle matching the user's default language when available.
+        val matchingEmbedded = findMatchingEmbeddedTrack(embeddedSubtitleOptions, preferredLang)
+        if (matchingEmbedded != null) {
+            selectEmbeddedSubtitle(matchingEmbedded, persist = false)
+            return@LaunchedEffect
+        }
+        if (!externalSubtitlesLoaded) return@LaunchedEffect
+        val allExternal = (activeSource.subtitles + availableSubtitles).distinctBy { it.url }
+        val matchingExternal = findMatchingExternalSubtitle(allExternal, preferredLang)
+        if (matchingExternal != null) {
+            selectExternalSubtitle(matchingExternal, persist = false)
+        } else {
+            disableSubtitles(persist = false)
+        }
+    }
+
+    LaunchedEffect(tracks, stage, audioDecisionApplied, model.defaultAudioLanguage) {
+        if (audioDecisionApplied) return@LaunchedEffect
+        val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        if (audioGroups.isEmpty()) return@LaunchedEffect
+        audioDecisionApplied = true
+        val preferredAudio = model.defaultAudioLanguage
+        if (preferredAudio.isBlank() || preferredAudio.equals("Auto", ignoreCase = true)) return@LaunchedEffect
+        val options = buildList {
+            audioGroups.forEach { group ->
+                for (index in 0 until group.length) {
+                    if (group.isTrackSupported(index)) {
+                        val format = group.getTrackFormat(index)
+                        val lang = format.language?.takeUnless { it.isBlank() || it == "und" }?.let(::normalizeLanguage).orEmpty()
+                        add(
+                            TrackOption(
+                                label = formatAudioTrackLabel(format, index),
+                                selected = group.isTrackSelected(index),
+                                override = TrackSelectionOverride(group.mediaTrackGroup, listOf(index)),
+                                language = lang,
+                                trackIndex = index
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        val matched = findMatchingAudioTrack(options, preferredAudio)
+        if (matched != null && !matched.selected && matched.override != null) {
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .addOverride(matched.override)
+                .build()
+        }
+    }
+
+    val nextFallback = remember(error, sources, activeSource, triedSources.size, live) {
+        if (error != null && !live) model.nextFallbackSource(activeSource, triedSources.toList()) else null
+    }
+    LaunchedEffect(error, sources, loadingSources, model.autoFallbackSource) {
+        if (error != null && !live) {
+            if (triedSources.none { it.matchesSavedSource(activeSource) }) {
+                triedSources.add(activeSource)
+            }
+            if (sources.isEmpty() && !loadingSources) {
+                loadSources()
+            } else if (model.autoFallbackSource && !hasPlayed && autoFallbacksUsed < 4) {
+                val candidate = model.nextFallbackSource(activeSource, triedSources.toList())
+                if (candidate != null) {
+                    onConsumeAutoFallback()
+                    triedSources.add(candidate)
+                    onSwitchSourceAt(candidate, position.takeIf { it > 0L } ?: initialPosition)
+                }
             }
         }
     }
 
-    LaunchedEffect(tracks, selectedSubtitleUrl) {
-        if (selectedSubtitleUrl == null && model.defaultSubtitleLanguage != "Off") {
-            val preferredLang = model.defaultSubtitleLanguage
-            val hasSelected = embeddedSubtitleOptions.any { it.selected }
-            if (!hasSelected) {
-                val matching = embeddedSubtitleOptions.firstOrNull {
-                    it.language.equals(preferredLang, ignoreCase = true) ||
-                        it.label.contains(preferredLang, ignoreCase = true)
-                }
-                if (matching != null) {
-                    selectEmbeddedSubtitle(matching)
-                }
-            }
+    val showUpNext = !live && !minimized && nextEpisode != null && duration >= 90_000L &&
+        position > 0L && (duration - position) in 1L..35_000L && !upNextDismissed && !ended &&
+        error == null && trackType == null && !showSourcePicker && !showSubtitlePicker && !showSubtitleSyncBar
+
+    LaunchedEffect(showUpNext, playing, nextEpisode) {
+        val targetEpisode = nextEpisode
+        if (!showUpNext || targetEpisode == null) {
+            upNextCountdown = 10
+            return@LaunchedEffect
+        }
+        while (upNextCountdown > 0) {
+            delay(1_000L)
+            if (playing) upNextCountdown--
+        }
+        if (!upNextDismissed) {
+            model.autoPlayNextEpisode(request.title, targetEpisode)
         }
     }
 
@@ -497,36 +719,52 @@ private fun Video(
         visible = true
         activity++
     }
+    fun commitSeek(target: Long) {
+        val maxLimit = if (live) maxSeekTarget.coerceAtLeast(target) else duration
+        val clamped = if (maxLimit > 0) target.coerceIn(0L, maxLimit) else target.coerceAtLeast(0L)
+        pendingSeekTarget = clamped
+        pendingSeekAt = SystemClock.elapsedRealtime()
+        position = clamped
+        seekPreview = null
+        player.seekTo(clamped)
+    }
     fun rewind() {
         if (live) {
             if (player.isCurrentMediaItemSeekable) {
-                val target = liveRewindTarget(player.currentPosition)
-                player.seekTo(target)
-                position = target
-                seekPreview = null
+                val base = seekPreview ?: pendingSeekTarget ?: player.currentPosition
+                commitSeek(liveRewindTarget(base))
             }
+        } else if (duration > 0) {
+            val base = seekPreview ?: pendingSeekTarget ?: player.currentPosition
+            commitSeek((base - 10_000L).coerceAtLeast(0L))
         } else player.seekBack()
         showControls()
     }
+    fun fastForward() {
+        if (!live && duration > 0) {
+            val base = seekPreview ?: pendingSeekTarget ?: player.currentPosition
+            commitSeek((base + 30_000L).coerceAtMost(duration))
+        } else if (!live) {
+            player.seekForward()
+        }
+        showControls()
+    }
     fun previewSeek(delta: Long) {
-        val base = seekPreview ?: player.currentPosition
+        val base = seekPreview ?: pendingSeekTarget ?: player.currentPosition
+        if (seekPreview == null) seekOriginPosition = base
         val maxLimit = if (live) maxSeekTarget.coerceAtLeast(base) else duration
         seekPreview = if (maxLimit > 0) (base + delta).coerceIn(0L, maxLimit) else null
         showControls()
     }
     fun seekToLive() {
         val target = maxSeekTarget.coerceAtLeast(player.currentPosition)
-        player.seekTo(target)
-        position = target
-        seekPreview = null
+        commitSeek(target)
         showControls()
     }
     LaunchedEffect(seekPreview) {
         val target = seekPreview ?: return@LaunchedEffect
-        delay(230)
-        player.seekTo(target)
-        position = target
-        seekPreview = null
+        delay(260)
+        commitSeek(target)
     }
     LaunchedEffect(focusTimeline) {
         if (focusTimeline) {
@@ -560,6 +798,13 @@ private fun Video(
         if (!showSubtitlePicker) return
         returningToControl = subtitleFocus
         showSubtitlePicker = false
+        showControls()
+    }
+
+    fun closeSubtitleSyncBar() {
+        if (!showSubtitleSyncBar) return
+        returningToControl = subtitleFocus
+        showSubtitleSyncBar = false
         showControls()
     }
 
@@ -625,10 +870,32 @@ private fun Video(
                 showControls()
             }
 
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    val pending = pendingSeekTarget
+                    if (pending != null && kotlin.math.abs(newPosition.positionMs - pending) <= 1_500L) {
+                        position = newPosition.positionMs
+                        pendingSeekTarget = null
+                    }
+                }
+            }
+
             override fun onTimelineChanged(timeline: Timeline, reason: Int) {
                 seekable = player.isCurrentMediaItemSeekable
                 duration = player.duration
-                position = player.currentPosition
+                val pending = pendingSeekTarget
+                val current = player.currentPosition
+                if (pending == null || !shouldKeepPendingSeek(
+                        pending, current, SystemClock.elapsedRealtime() - pendingSeekAt, stage == Player.STATE_READY
+                    )
+                ) {
+                    pendingSeekTarget = null
+                    position = current
+                }
                 if (live) {
                     val cur = player.currentPosition
                     if (cur > liveEdgePosition) liveEdgePosition = cur
@@ -663,7 +930,17 @@ private fun Video(
     LaunchedEffect(player, minimized) {
         var lastSaved: Long? = null
         while (true) {
-            position = player.currentPosition
+            val current = player.currentPosition
+            val pending = pendingSeekTarget
+            if (pending == null || !shouldKeepPendingSeek(
+                    pending, current, SystemClock.elapsedRealtime() - pendingSeekAt, stage == Player.STATE_READY
+                )
+            ) {
+                pendingSeekTarget = null
+                position = current
+            } else {
+                position = pending
+            }
             duration = player.duration
             bufferedPosition = player.bufferedPosition
             bufferedDuration = player.totalBufferedDuration
@@ -698,26 +975,27 @@ private fun Video(
         trackType = null
         showSourcePicker = false
         showSubtitlePicker = false
+        showSubtitleSyncBar = false
         if (!minimized) {
             wasExpanded = true
+            overlayMemory.set("video-controls", "video/play")
             showControls()
-            if (!player.playWhenReady) {
-                focusPlayButton = true
-            }
+            focusPlayButton = true
         }
     }
     LaunchedEffect(focusPlayButton) {
         if (focusPlayButton) {
             if (!minimized && visible && error == null && trackType == null &&
-                !showSourcePicker && !showSubtitlePicker && !focusTimeline) {
+                !showSourcePicker && !showSubtitlePicker && !showSubtitleSyncBar && !focusTimeline) {
+                withFrameNanos { }
                 withFrameNanos { }
                 playButtonFocus.tryFocus()
             }
             focusPlayButton = false
         }
     }
-    LaunchedEffect(minimized, visible, playing, activity, trackType, showSourcePicker, showSubtitlePicker, error) {
-        if (!minimized && visible && playing && trackType == null && !showSourcePicker && !showSubtitlePicker && error == null) {
+    LaunchedEffect(minimized, visible, playing, activity, trackType, showSourcePicker, showSubtitlePicker, showSubtitleSyncBar, error) {
+        if (!minimized && visible && playing && trackType == null && !showSourcePicker && !showSubtitlePicker && !showSubtitleSyncBar && error == null) {
             delay(6_500)
             visible = false
         }
@@ -736,9 +1014,11 @@ private fun Video(
     }
     BackHandler(!minimized) {
         when {
+            showSubtitleSyncBar -> closeSubtitleSyncBar()
             showSubtitlePicker -> closeSubtitlePicker()
             showSourcePicker -> closeSourcePicker()
             trackType != null -> closeTrackPicker()
+            showUpNext -> upNextDismissed = true
             error == null -> minimize()
             else -> exit()
         }
@@ -747,12 +1027,12 @@ private fun Video(
     Box(Modifier.fillMaxSize().onPreviewKeyEvent { key ->
         val code = key.nativeKeyEvent.keyCode
         if (minimized || key.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-        val noPickerOpen = trackType == null && !showSourcePicker && !showSubtitlePicker
+        val noPickerOpen = trackType == null && !showSourcePicker && !showSubtitlePicker && !showSubtitleSyncBar && !showUpNext
         when (code) {
             AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, AndroidKeyEvent.KEYCODE_HEADSETHOOK -> { toggle(); true }
             AndroidKeyEvent.KEYCODE_MEDIA_PLAY -> { player.play(); showControls(); true }
             AndroidKeyEvent.KEYCODE_MEDIA_PAUSE -> { player.pause(); showControls(); true }
-            AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { if (!live) player.seekForward(); showControls(); true }
+            AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { fastForward(); true }
             AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> { rewind(); true }
             AndroidKeyEvent.KEYCODE_CHANNEL_UP, AndroidKeyEvent.KEYCODE_PAGE_UP -> {
                 if (live && noPickerOpen) model.switchLiveChannel(1) else false
@@ -808,7 +1088,7 @@ private fun Video(
         if (activeSubtitleText != null && !minimized) {
             Box(
                 Modifier.fillMaxSize().padding(horizontal = 48.dp)
-                    .padding(bottom = if (visible) 116.dp else 44.dp),
+                    .padding(bottom = if (visible) 116.dp else if (showSubtitleSyncBar) 92.dp else 44.dp),
                 contentAlignment = Alignment.BottomCenter
             ) {
                 Text(
@@ -895,7 +1175,21 @@ private fun Video(
                     }
                     if (activeError != null) {
                         Muted(playerError(activeError, prepared.torrent, "TV"))
-                        IconAction(TvGlyph.RETRY, "Retry", "video/retry", preferred = true, primary = true, onClick = retry)
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Action("Retry", TvGlyph.RETRY, "video/retry", preferred = nextFallback == null, primary = nextFallback == null, onClick = retry)
+                            if (nextFallback != null) {
+                                Action("Try next source", TvGlyph.SKIP_NEXT, "video/next-source", preferred = true, primary = true) {
+                                    if (triedSources.none { it.matchesSavedSource(activeSource) }) triedSources.add(activeSource)
+                                    triedSources.add(nextFallback)
+                                    onSwitchSourceAt(nextFallback, position.takeIf { it > 0L } ?: initialPosition)
+                                }
+                            } else if (!live) {
+                                Action("Choose source", TvGlyph.GRID, "video/error-sources") {
+                                    showSourcePicker = true
+                                    loadSources()
+                                }
+                            }
+                        }
                     } else {
                         if ((!live && duration > 0) || (live && canRewindLive && maxSeekTarget > 0)) {
                             val displayedPosition = seekPreview ?: position
@@ -936,9 +1230,7 @@ private fun Video(
                                             AndroidKeyEvent.KEYCODE_NUMPAD_ENTER -> {
                                                 val target = seekPreview
                                                 if (target != null) {
-                                                    player.seekTo(target)
-                                                    position = target
-                                                    seekPreview = null
+                                                    commitSeek(target)
                                                     showControls()
                                                 } else {
                                                     toggle()
@@ -951,18 +1243,88 @@ private fun Video(
                                 }
                                 .semantics { contentDescription = if (live) "Live TV timeline. Press left to rewind, right to advance to live." else "Timeline. Press left or right to seek." }
                                 .focusable() else Modifier
+                            val scrubActive = timelineFocused || seekPreview != null
+                            val barHeight by animateDpAsState(if (scrubActive) 6.dp else 4.dp, tween(140), label = "barHeight")
+                            val pipeWidth by animateDpAsState(if (scrubActive) 3.dp else 2.5.dp, tween(140), label = "pipeWidth")
+                            val pipeHeight by animateDpAsState(if (scrubActive) 18.dp else 13.dp, tween(140), label = "pipeHeight")
                             Row(timeline.heightIn(min = 28.dp), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Muted(leftLabel, size = 12)
-                                Box(Modifier.weight(1f).height(if (timelineFocused) 7.dp else 4.dp)
-                                    .background(Fog.copy(alpha = .36f), RoundedCornerShape(2.dp))) {
-                                    Box(Modifier.fillMaxWidth(bufferFraction)
-                                        .fillMaxHeight().background(Porcelain.copy(alpha = .43f), RoundedCornerShape(2.dp)))
-                                    Box(Modifier.fillMaxWidth(progressFraction)
-                                        .fillMaxHeight().background(if (timelineFocused) Porcelain else Fog, RoundedCornerShape(2.dp)))
+                                Text(
+                                    leftLabel,
+                                    color = if (seekPreview != null) Porcelain else Fog,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Normal
+                                )
+                                BoxWithConstraints(
+                                    Modifier.weight(1f).height(20.dp),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    val pipeShape = RoundedCornerShape(1.5.dp)
+                                    val pipeX = (maxWidth - pipeWidth).coerceAtLeast(0.dp) * progressFraction
+                                    val trackShape = RoundedCornerShape(3.dp)
+                                    Box(
+                                        Modifier.fillMaxWidth().height(barHeight)
+                                            .background(Fog.copy(alpha = .34f), trackShape)
+                                    ) {
+                                        Box(
+                                            Modifier.fillMaxWidth(bufferFraction)
+                                                .fillMaxHeight()
+                                                .background(Porcelain.copy(alpha = .38f), trackShape)
+                                        )
+                                        Box(
+                                            Modifier.fillMaxWidth(progressFraction)
+                                                .fillMaxHeight()
+                                                .background(if (scrubActive) Porcelain else Porcelain.copy(alpha = .82f), trackShape)
+                                        )
+                                    }
+                                    Box(
+                                        Modifier
+                                            .offset(x = pipeX)
+                                            .size(width = pipeWidth, height = pipeHeight)
+                                            .shadow(4.dp, pipeShape, clip = false)
+                                            .background(Porcelain, pipeShape)
+                                    )
+                                    val previewTarget = seekPreview
+                                    if (previewTarget != null) {
+                                        val deltaText = formatSeekDelta(previewTarget - seekOriginPosition)
+                                        val pillShape = RoundedCornerShape(999.dp)
+                                        val pillWidth = 88.dp
+                                        val pillX = (pipeX + pipeWidth / 2 - pillWidth / 2)
+                                            .coerceIn(0.dp, (maxWidth - pillWidth).coerceAtLeast(0.dp))
+                                        Row(
+                                            Modifier
+                                                .align(Alignment.TopStart)
+                                                .offset(x = pillX, y = (-26).dp)
+                                                .widthIn(min = pillWidth)
+                                                .shadow(8.dp, pillShape, clip = false)
+                                                .background(Porcelain, pillShape)
+                                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                formatPlaybackTime(previewTarget),
+                                                color = Ink,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1
+                                            )
+                                            Text(
+                                                " · $deltaText",
+                                                color = Ink.copy(alpha = 0.65f),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
                                 }
-                                Text(rightLabel, color = if (live && rightLabel.startsWith("●")) Glacier else Fog,
-                                    fontSize = 12.sp, fontWeight = if (live && rightLabel.startsWith("●")) FontWeight.Bold else FontWeight.Normal)
+                                Text(
+                                    rightLabel,
+                                    color = if (live && rightLabel.startsWith("●")) Porcelain else Fog,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (live && rightLabel.startsWith("●")) FontWeight.Bold else FontWeight.Normal
+                                )
                             }
                         } else if (live) {
                             Muted("Live TV", size = 12)
@@ -1048,7 +1410,7 @@ private fun Video(
                     properties = PopupProperties(focusable = true)) {
                     FocusScope(overlayMemory, "subtitles") {
                         SubtitleFloatingPicker(
-                            availableSubtitles = (activeSource.subtitles + availableSubtitles).distinctBy { it.url },
+                            availableSubtitles = (listOfNotNull(selectedRememberedSubtitle) + activeSource.subtitles + availableSubtitles).distinctBy { it.url },
                             loading = loadingSubtitles,
                             embeddedOptions = embeddedSubtitleOptions,
                             selectedUrl = selectedSubtitleUrl,
@@ -1065,9 +1427,45 @@ private fun Video(
                             onAdjustDelay = { delta ->
                                 adjustSubtitleDelay(delta)
                             },
+                            onOpenLiveSync = {
+                                showSubtitlePicker = false
+                                visible = false
+                                showSubtitleSyncBar = true
+                            },
                             close = ::closeSubtitlePicker
                         )
                     }
+                }
+            }
+        }
+        if (showSubtitleSyncBar) {
+            Box(Modifier.align(Alignment.BottomCenter).padding(horizontal = Rail, vertical = 22.dp)) {
+                FocusScope(overlayMemory, "subtitle-live-sync") {
+                    SubtitleLiveSyncBar(
+                        subtitleDelayMs = subtitleDelayMs,
+                        onAdjustDelay = ::adjustSubtitleDelay,
+                        onDone = ::closeSubtitleSyncBar
+                    )
+                }
+            }
+        }
+        if (showUpNext) {
+            val upcoming = nextEpisode!!
+            Box(
+                Modifier.align(Alignment.BottomEnd)
+                    .padding(end = Rail, bottom = if (visible) 132.dp else 32.dp)
+            ) {
+                FocusScope(overlayMemory, "video-up-next") {
+                    UpNextCard(
+                        title = request.title,
+                        episode = upcoming,
+                        countdownSec = upNextCountdown,
+                        onPlayNow = {
+                            upNextDismissed = true
+                            model.autoPlayNextEpisode(request.title, upcoming)
+                        },
+                        onCancel = { upNextDismissed = true }
+                    )
                 }
             }
         }
@@ -1129,6 +1527,7 @@ private fun SubtitleFloatingPicker(
     onSelectEmbedded: (TrackOption) -> Unit,
     onDisable: () -> Unit,
     onAdjustDelay: (Long) -> Unit,
+    onOpenLiveSync: () -> Unit,
     close: () -> Unit
 ) {
     val shape = RoundedCornerShape(16.dp)
@@ -1164,7 +1563,9 @@ private fun SubtitleFloatingPicker(
         if (selectedSource != "All" && selectedSource != "Embedded") emptyList()
         else {
             embeddedOptions.filter { track ->
-                selectedLanguage == "All" || track.language.equals(selectedLanguage, ignoreCase = true)
+                selectedLanguage == "All" ||
+                    languagesMatch(track.language, selectedLanguage) ||
+                    languagesMatch(track.label, selectedLanguage)
             }
         }
     }
@@ -1176,7 +1577,7 @@ private fun SubtitleFloatingPicker(
                 "OpenSubtitles" -> sub.source.isBlank() || sub.source.equals("OpenSubtitles", ignoreCase = true)
                 else -> sub.source.equals(selectedSource, ignoreCase = true)
             }
-            val langMatch = selectedLanguage == "All" || normalizeLanguage(sub.language).equals(selectedLanguage, ignoreCase = true)
+            val langMatch = selectedLanguage == "All" || languagesMatch(sub.language, selectedLanguage)
             srcMatch && langMatch
         }
     }
@@ -1210,8 +1611,18 @@ private fun SubtitleFloatingPicker(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Timing Delay", color = Fog, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                Text(formattedDelay, color = Porcelain, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Timing Delay · $formattedDelay", color = Fog, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                RemoteButton("sub-live-sync", radius = 12, onClick = onOpenLiveSync) { focused ->
+                    Text(
+                        "Live sync",
+                        modifier = Modifier
+                            .background(if (focused) Porcelain else Slate, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        color = if (focused) Ink else Porcelain,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
             Row(
                 Modifier.fillMaxWidth().focusGroup(),
@@ -1641,8 +2052,12 @@ private fun SourceFloatingPicker(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 itemsIndexed(sources, key = { index, s -> s.provider + s.label + index }) { index, s ->
-                    val isSelected = s == currentSource
+                    val isSelected = s.matchesSavedSource(currentSource)
                     val transport = if (s.url != null) "Direct" else if (p2p) "Torrent" else "Torrent off"
+                    val matchesQuality = sourceQuality(s)?.equals(preferredQuality, ignoreCase = true) == true
+                    val seeds = remember(s) { s.seedCount() }
+                    val size = remember(s) { s.fileSize() }
+                    val origin = remember(s) { s.originName() }
                     RemoteButton(
                         id = "floating-sources/$index",
                         modifier = Modifier.fillMaxWidth().semantics {
@@ -1669,17 +2084,46 @@ private fun SourceFloatingPicker(
                                 Modifier.size(16.dp)
                             )
                             SourceHealthDot(s, focused)
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    s.label, color = tint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis
-                                )
-                                val preferredTag = "Preferred".takeIf {
-                                    sourceQuality(s)?.equals(preferredQuality, ignoreCase = true) == true
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Text(
+                                        s.label, color = tint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (matchesQuality) {
+                                        Glyph(TvGlyph.STAR_FILLED, tint, Modifier.size(11.dp))
+                                    }
                                 }
-                                val desc = listOfNotNull(s.provider, transport, preferredTag, s.description.trim().takeIf(String::isNotBlank))
-                                    .joinToString(" · ")
-                                Text(desc, color = mutedTint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (seeds != null) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Glyph(TvGlyph.PEERS, mutedTint, Modifier.size(10.dp))
+                                            Text("$seeds", color = mutedTint, fontSize = 11.sp, maxLines = 1)
+                                        }
+                                    }
+                                    if (size != null) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Glyph(TvGlyph.STORAGE, mutedTint, Modifier.size(10.dp))
+                                            Text(size, color = mutedTint, fontSize = 11.sp, maxLines = 1)
+                                        }
+                                    }
+                                    val sourceText = origin ?: transport
+                                    Row(
+                                        Modifier.weight(1f, fill = false),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Glyph(TvGlyph.SERVER, mutedTint, Modifier.size(10.dp))
+                                        Text(sourceText, color = mutedTint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1688,4 +2132,161 @@ private fun SourceFloatingPicker(
         }
     }
     inspectedSource?.let { SourceDetails(it) { inspectedSource = null } }
+}
+
+@Composable
+private fun SubtitleLiveSyncBar(
+    subtitleDelayMs: Long,
+    onAdjustDelay: (Long) -> Unit,
+    onDone: () -> Unit
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Row(
+        Modifier
+            .background(Slate, shape)
+            .border(1.dp, CardBorder, shape)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .focusGroup(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Glyph(TvGlyph.SUBTITLES, Fog, Modifier.size(16.dp))
+        Text(
+            formatSubtitleDelay(subtitleDelayMs),
+            color = Porcelain,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.widthIn(min = 52.dp)
+        )
+        listOf(
+            Triple("live-sync-m500", "-0.5s", -500L),
+            Triple("live-sync-m100", "-0.1s", -100L),
+            Triple("live-sync-rst", "Reset", 0L),
+            Triple("live-sync-p100", "+0.1s", 100L),
+            Triple("live-sync-p500", "+0.5s", 500L)
+        ).forEachIndexed { idx, (id, label, delta) ->
+            RemoteButton(id = id, preferred = idx == 3, radius = 12, onClick = { onAdjustDelay(delta) }) { focused ->
+                Text(
+                    label,
+                    modifier = Modifier
+                        .background(if (focused) Porcelain else Ink, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    color = if (focused) Ink else Porcelain,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+        RemoteButton(id = "live-sync-done", radius = 12, onClick = onDone) { focused ->
+            Text(
+                "Done",
+                modifier = Modifier
+                    .background(if (focused) Porcelain else Ink, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                color = if (focused) Ink else Porcelain,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@Composable
+private fun UpNextCard(
+    title: Title,
+    episode: Episode,
+    countdownSec: Int,
+    onPlayNow: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val shape = RoundedCornerShape(14.dp)
+    val thumb = episode.thumbnail.ifBlank { title.backdrop.ifBlank { title.poster } }
+    val epLabel = listOfNotNull(
+        episode.season?.let { "S$it" },
+        episode.number?.let { "E$it" }
+    ).joinToString(" ")
+    Row(
+        Modifier
+            .width(368.dp)
+            .background(Slate, shape)
+            .border(1.dp, CardBorder, shape)
+            .padding(12.dp)
+            .focusGroup(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            Modifier.size(width = 102.dp, height = 58.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Ink)
+        ) {
+            if (thumb.isNotBlank()) {
+                Artwork(thumb, title.allowHttp, Modifier.matchParentSize())
+            } else {
+                Prism(Modifier.matchParentSize(), Fog.copy(alpha = 0.5f))
+            }
+            Box(
+                Modifier.align(Alignment.Center).size(30.dp)
+                    .background(Ink.copy(alpha = 0.85f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(
+                    progress = { (countdownSec.coerceIn(0, 10) / 10f) },
+                    modifier = Modifier.size(30.dp),
+                    color = Porcelain,
+                    trackColor = Porcelain.copy(alpha = 0.22f),
+                    strokeWidth = 2.5.dp
+                )
+                Text(
+                    "$countdownSec",
+                    color = Porcelain,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    if (epLabel.isNotBlank()) "UP NEXT · $epLabel" else "UP NEXT",
+                    color = Fog,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.6.sp,
+                    maxLines = 1
+                )
+                Text(
+                    episode.name,
+                    color = Porcelain,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                RemoteButton("up-next/play", preferred = true, filled = true, radius = 16, onClick = onPlayNow) { focused ->
+                    Row(
+                        Modifier.background(if (focused) Porcelain else Porcelain.copy(alpha = 0.90f), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Glyph(TvGlyph.PLAY, Ink, Modifier.size(12.dp))
+                        Text("Play now", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                RemoteButton("up-next/cancel", radius = 16, onClick = onCancel) { focused ->
+                    Text(
+                        "Cancel",
+                        Modifier.background(if (focused) Porcelain else Ink, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                        color = if (focused) Ink else Porcelain,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
 }

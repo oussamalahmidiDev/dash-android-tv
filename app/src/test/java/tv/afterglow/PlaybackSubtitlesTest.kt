@@ -62,4 +62,42 @@ class PlaybackSubtitlesTest {
         assertEquals(listOf(t1, t2), filterTitlesByCategory(shelves, "Action"))
         assertEquals(listOf(t1), filterTitlesByCategory(shelves, "sci-fi"))
     }
+
+    @Test
+    fun matchesLanguagesAcrossSettingsAndIsoCodes() {
+        assertEquals(true, languagesMatch("Français", "French"))
+        assertEquals(true, languagesMatch("fre", "French"))
+        assertEquals(true, languagesMatch("fra", "French"))
+        assertEquals(true, languagesMatch("Español", "Spanish"))
+        assertEquals(true, languagesMatch("spa", "Spanish"))
+        assertEquals(true, languagesMatch("Deutsch", "German"))
+        assertEquals(true, languagesMatch("ara", "Arabic"))
+        assertEquals(true, languagesMatch("English (SDH)", "English"))
+        assertEquals(false, languagesMatch("French", "English"))
+        assertEquals(false, languagesMatch("English", "Off"))
+    }
+
+    @Test
+    fun prefersNonForcedEmbeddedTrackMatchingDefaultLanguage() {
+        val forced = TrackOption("English (Forced)", selected = false, language = "English", trackIndex = 0)
+        val full = TrackOption("English", selected = false, language = "English", trackIndex = 1)
+        val french = TrackOption("Français", selected = false, language = "Français", trackIndex = 2)
+
+        assertEquals(full, findMatchingEmbeddedTrack(listOf(forced, full, french), "English"))
+        assertEquals(french, findMatchingEmbeddedTrack(listOf(forced, full, french), "French"))
+        assertNull(findMatchingEmbeddedTrack(listOf(forced, full, french), "Arabic"))
+    }
+
+    @Test
+    fun cleansAndLooselyMatchesMovieNamesForSubtitles() {
+        assertEquals("The Matrix", cleanTitleForSubtitleLookup("EN - The.Matrix.1999.1080p.BluRay.x264"))
+        assertEquals("Inception", cleanTitleForSubtitleLookup("[FR] Inception (2010) [4K]"))
+        assertEquals("Dune Part Two", cleanTitleForSubtitleLookup("VOD | Dune.Part.Two.2024.WEB-DL.HEVC"))
+
+        assertEquals(true, matchesTitleNameLoosely("EN - The Matrix (1999) 1080p", "The Matrix"))
+        assertEquals(true, matchesTitleNameLoosely("Dune Part Two", "Dune: Part Two"))
+        assertEquals(true, matchesTitleNameLoosely("Spider-Man No Way Home", "Spider-Man: No Way Home"))
+        assertEquals(true, matchesTitleNameLoosely("Amelie", "Amélie"))
+        assertEquals(false, matchesTitleNameLoosely("Inception", "Interstellar"))
+    }
 }

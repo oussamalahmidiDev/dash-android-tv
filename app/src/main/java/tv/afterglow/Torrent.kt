@@ -72,6 +72,12 @@ internal class TorrentEngine(context: Context, magnet: String) {
     private var priorityPiece = -1
     private var windowEnd = -1
     private var windowPieces = 0
+    private var activeVideoKey: String? = null
+    private var activeVideoFile: File? = null
+    private var activeVideoOffset = 0L
+    private var activeVideoSize = 0L
+    private var activePieceLength = 0
+    private var activeLastPiece = -1
 
     init {
         root.listFiles()?.forEach { it.deleteRecursively() }
@@ -201,14 +207,22 @@ internal class TorrentEngine(context: Context, magnet: String) {
         val file = safeFile(files.filePath(video.index))
         val fileOffset = files.fileOffset(video.index)
         val lastPiece = ((fileOffset + video.bytes - 1) / pieceLength).toInt().coerceIn(0, numPieces - 1)
+        val videoCacheKey = "$torrentKey.${video.index}"
         synchronized(lock) {
             checkOpen()
-            windowPieces = ((8L * 1024 * 1024) / pieceLength).toInt().coerceIn(1, 16)
-            // Leave payload requests suspended until playback encounters a cache miss.
+            // Keep ~24 MB ahead so high-bitrate streams maintain at least ~30s of forward cache.
+            windowPieces = ((24L * 1024 * 1024) / pieceLength).toInt().coerceIn(2, 32)
+            activeVideoKey = videoCacheKey
+            activeVideoFile = file
+            activeVideoOffset = fileOffset
+            activeVideoSize = video.bytes
+            activePieceLength = pieceLength
+            activeLastPiece = lastPiece
+            // Leave payload requests suspended until playback starts or prefetches.
             handle.prioritizePieces(Array(numPieces) { Priority.IGNORE })
         }
         return DataSource.Factory {
-            TorrentDataSource(this, savedMedia, "$torrentKey.${video.index}", file,
+            TorrentDataSource(this, savedMedia, videoCacheKey, file,
                 video.bytes, fileOffset, pieceLength, lastPiece)
         }
     }
@@ -221,35 +235,79 @@ internal class TorrentEngine(context: Context, magnet: String) {
         return candidate
     }
 
+    internal fun prefetchAhead(piece: Int, last: Int) {
+        synchronized(lock) {
+            if (canceled || !::handle.isInitialized || !handle.isValid) return
+            if (priorityPiece == piece) return
+            updateWindowLocked(piece, last, seek = false, forcePiece = false)
+        }
+    }
+
     internal fun waitFor(piece: Int, last: Int, seek: Boolean) {
         savedMedia.entry(metadataKey)
         synchronized(lock) {
             checkOpen()
             if (priorityPiece != piece || seek) {
-                val firstRequest = priorityPiece < 0
-                val reset = firstRequest || seek || piece < priorityPiece || piece > priorityPiece + 1
-                val end = minOf(piece + windowPieces - 1, last)
-                if (reset) handle.clearPieceDeadlines()
-                val first = if (reset) piece else windowEnd + 1
-                for (next in first..end) {
-                    if (!handle.havePiece(next)) handle.piecePriority(next, Priority.SEVEN)
-                }
-                if (!firstRequest) {
-                    for (old in priorityPiece..windowEnd) {
-                        if (old !in piece..end && !handle.havePiece(old)) handle.piecePriority(old, Priority.IGNORE)
-                    }
-                } else handle.unsetFlags(TorrentFlags.UPLOAD_MODE)
-                scheduleDeadlines(piece, first, end)
-                priorityPiece = piece
-                windowEnd = end
+                updateWindowLocked(piece, last, seek = seek, forcePiece = true)
             }
         }
         waitUntilAvailable(piece, SystemClock.elapsedRealtime() + 45_000L)
     }
 
-    private fun scheduleDeadlines(piece: Int, first: Int, last: Int) {
+    private fun updateWindowLocked(piece: Int, last: Int, seek: Boolean, forcePiece: Boolean) {
+        val firstRequest = priorityPiece < 0
+        val reset = firstRequest || seek || piece < priorityPiece || piece > priorityPiece + 1
+        val end = minOf(piece + windowPieces - 1, last)
+        if (reset) handle.clearPieceDeadlines()
+        val first = if (reset) piece else windowEnd + 1
+        val keyPrefix = activeVideoKey
+        for (next in first..end) {
+            val cached = !forcePiece || next != piece
+            val alreadyCached = cached && keyPrefix != null && savedMedia.entry("$keyPrefix.$next") != null
+            if (!alreadyCached && !handle.havePiece(next)) {
+                handle.piecePriority(next, Priority.SEVEN)
+            }
+        }
+        if (!firstRequest) {
+            for (old in priorityPiece..windowEnd) {
+                if (old !in piece..end && !handle.havePiece(old)) handle.piecePriority(old, Priority.IGNORE)
+            }
+        } else {
+            handle.unsetFlags(TorrentFlags.UPLOAD_MODE)
+        }
+        scheduleDeadlines(piece, first, end, forcePiece)
+        priorityPiece = piece
+        windowEnd = end
+    }
+
+    private fun scheduleDeadlines(piece: Int, first: Int, last: Int, forcePiece: Boolean) {
+        val keyPrefix = activeVideoKey
         for (next in first..last) {
-            if (!handle.havePiece(next)) handle.setPieceDeadline(next, (next - piece) * 200)
+            val checkCache = !forcePiece || next != piece
+            val alreadyCached = checkCache && keyPrefix != null && savedMedia.entry("$keyPrefix.$next") != null
+            if (!alreadyCached && !handle.havePiece(next)) {
+                handle.setPieceDeadline(next, (next - piece) * 200)
+            }
+        }
+    }
+
+    private fun flushCompletedWindowToCache() {
+        val videoFile = activeVideoFile?.takeIf(File::isFile) ?: return
+        val keyPrefix = activeVideoKey ?: return
+        val pieceLen = activePieceLength
+        if (!::handle.isInitialized || !handle.isValid || pieceLen <= 0 || priorityPiece < 0 || windowEnd < priorityPiece) return
+        val end = minOf(windowEnd, activeLastPiece)
+        RandomAccessFile(videoFile, "r").use { raf ->
+            val fileLen = raf.length()
+            for (p in priorityPiece..end) {
+                if (!handle.havePiece(p)) continue
+                val pieceStart = (p.toLong() * pieceLen - activeVideoOffset).coerceAtLeast(0L)
+                val pieceEnd = ((p.toLong() + 1) * pieceLen - activeVideoOffset).coerceAtMost(activeVideoSize)
+                val bytes = pieceEnd - pieceStart
+                if (bytes > 0 && pieceStart + bytes <= fileLen) {
+                    savedMedia.putRange("$keyPrefix.$p", raf, pieceStart, bytes)
+                }
+            }
         }
     }
 
@@ -304,6 +362,7 @@ internal class TorrentEngine(context: Context, magnet: String) {
     fun close() {
         cancel()
         synchronized(lock) {
+            attempt { flushCompletedWindowToCache() }
             try { if (manager.isRunning) manager.stop() }
             finally { cache.deleteRecursively() }
         }
@@ -361,6 +420,9 @@ private class TorrentDataSource(
                 newRange = false
                 val input = source ?: RandomAccessFile(file, "r").also { source = it }
                 cache.putRange(key, input, activePieceStart, bytes)
+            } else {
+                // Keep libtorrent prefetching uncached pieces ahead while serving cached pieces from disk.
+                engine.prefetchAhead(piece, lastPiece)
             }
             activePiece = piece
         }

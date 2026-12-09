@@ -31,7 +31,9 @@ internal data class SavedLibrary(
     val recentSearches: List<String> = emptyList(),
     val defaultQuality: String = "1080p",
     val defaultSubtitleLanguage: String = "English",
+    val defaultAudioLanguage: String = "Auto",
     val audioPassthrough: Boolean = false,
+    val autoFallbackSource: Boolean = false,
     val subtitleFontSize: Int = 22,
     val subtitleBgAlpha: Float = 0.72f
 )
@@ -69,15 +71,17 @@ internal class Library(context: Context) {
         val recentSearches = store.load<List<String>>("recent-searches") ?: emptyList()
         val defaultQuality = store.load<String>("default-quality") ?: "1080p"
         val defaultSubtitleLanguage = store.load<String>("default-subtitle-lang") ?: "English"
+        val defaultAudioLanguage = store.load<String>("default-audio-lang") ?: "Auto"
         val audioPassthrough = store.load<Boolean>("audio-passthrough") ?: false
+        val autoFallbackSource = store.load<Boolean>("auto-fallback-source") ?: false
         val subtitleFontSize = store.load<Int>("subtitle-font-size") ?: 22
         val subtitleBgAlpha = store.load<Float>("subtitle-bg-alpha") ?: 0.72f
         SavedLibrary(local, restoreAddons(), store.load("shelves") ?: emptyList(),
             store.list("favorite/").map { json.decodeFromString<Title>(it) },
             store.list("progress/").map { json.decodeFromString<Resume>(it) }.sortedByDescending(Resume::updated),
             store.load("p2p") ?: false, recents,
-            recentSearches, defaultQuality, defaultSubtitleLanguage,
-            audioPassthrough, subtitleFontSize, subtitleBgAlpha)
+            recentSearches, defaultQuality, defaultSubtitleLanguage, defaultAudioLanguage,
+            audioPassthrough, autoFallbackSource, subtitleFontSize, subtitleBgAlpha)
     }
 
     private suspend fun restoreAddons(): List<Addon> {
@@ -217,7 +221,9 @@ internal class Library(context: Context) {
 
     suspend fun saveDefaultQuality(quality: String) = io { store.change("default-quality" to json.encodeToString(quality)) }
     suspend fun saveDefaultSubtitleLanguage(lang: String) = io { store.change("default-subtitle-lang" to json.encodeToString(lang)) }
+    suspend fun saveDefaultAudioLanguage(lang: String) = io { store.change("default-audio-lang" to json.encodeToString(lang)) }
     suspend fun saveAudioPassthrough(enabled: Boolean) = io { store.change("audio-passthrough" to json.encodeToString(enabled)) }
+    suspend fun saveAutoFallbackSource(enabled: Boolean) = io { store.change("auto-fallback-source" to json.encodeToString(enabled)) }
     suspend fun saveSubtitleFontSize(sizeSp: Int) = io { store.change("subtitle-font-size" to json.encodeToString(sizeSp)) }
     suspend fun saveSubtitleBgAlpha(alpha: Float) = io { store.change("subtitle-bg-alpha" to json.encodeToString(alpha)) }
 
@@ -271,15 +277,50 @@ internal class Library(context: Context) {
         result
     }
 
+    private val resolvedImdbCache = ConcurrentHashMap<String, String>()
+
+    private suspend fun resolveImdbIdByName(title: Title): String? {
+        if (title.id.startsWith("tt")) return title.id
+        resolvedImdbCache[title.key]?.let { return it.takeIf(String::isNotEmpty) }
+        val type = title.kind.stremioType()
+        val searchCatalog = cinemetaDefault.catalogs.firstOrNull { it.type == type && it.search } ?: return null
+        val cleaned = cleanTitleForSubtitleLookup(title.name).ifBlank { title.name.trim() }
+        if (cleaned.isBlank()) return null
+        val queries = linkedSetOf(cleaned)
+        cleaned.substringBefore(':').trim().takeIf { it.length >= 3 && it != cleaned }?.let(queries::add)
+        cleaned.substringBefore(" - ").trim().takeIf { it.length >= 3 && it != cleaned }?.let(queries::add)
+        var bestId: String? = null
+        var bestScore = 0
+        for (q in queries) {
+            val candidates = attempt { stremio.catalog(cinemetaDefault, searchCatalog, query = q).titles }.orEmpty()
+            for (candidate in candidates) {
+                if (!candidate.id.startsWith("tt")) continue
+                val score = scoreTitleLooseMatch(cleaned, candidate.name)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestId = candidate.id
+                }
+            }
+            if (bestScore >= 85) break
+        }
+        resolvedImdbCache[title.key] = bestId.orEmpty()
+        return bestId
+    }
+
     suspend fun fetchSubtitles(
         addons: List<Addon>, title: Title, episode: Episode?
     ): List<Subtitle> = io {
-        if (title.iptv) return@io emptyList()
-        val id = episode?.id ?: title.id
+        if (title.kind == Kind.LIVE) return@io emptyList()
         val type = title.kind.stremioType()
+        val initialIds = buildSubtitleCandidateIds(title, episode)
+        val resolvedImdb = if (initialIds.none { it.startsWith("tt") }) resolveImdbIdByName(title) else null
+        val candidateIds = buildSubtitleCandidateIds(title, episode, resolvedImdb)
+        if (candidateIds.isEmpty()) return@io emptyList()
         val allAddons = (addons + openSubtitlesDefault).distinctBy(Addon::url)
-        val matches = allAddons.filter { it.supports("subtitles", type, id) }
-        val responses = parallel(matches) { addon ->
+        val requests = candidateIds.flatMap { id ->
+            allAddons.filter { it.supports("subtitles", type, id) }.map { it to id }
+        }
+        val responses = parallel(requests) { (addon, id) ->
             attempt { stremio.subtitles(addon, type, id) }
         }
         responses.filterNotNull().flatten().distinctBy { it.url }

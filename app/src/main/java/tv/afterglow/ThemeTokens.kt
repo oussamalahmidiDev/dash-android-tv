@@ -1,6 +1,8 @@
 package tv.afterglow
 
 import android.content.Context
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -22,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -189,7 +192,7 @@ internal fun Artwork(
     val safe = remember(url, allowHttp) { url.httpUrl()?.takeIf { allowHttp || it.isHttps } }
     val loader = remember(context, allowHttp) { ArtworkLoaders.get(context, allowHttp) }
     if (safe != null) AsyncImage(
-        remember(safe) { ImageRequest.Builder(context).data(safe.toString()).crossfade(true).build() },
+        remember(context, safe) { ImageRequest.Builder(context).data(safe.toString()).crossfade(120).build() },
         contentDescription = null, imageLoader = loader, contentScale = scale, alignment = alignment,
         modifier = modifier, colorFilter = colorFilter, onSuccess = { onLoaded?.invoke() }
     )
@@ -202,11 +205,11 @@ private object ArtworkLoaders {
 
     private fun diskCache(app: Context): DiskCache = sharedDiskCache ?: DiskCache.Builder()
         .directory(app.cacheDir.resolve("image_cache"))
-        .maxSizeBytes(64L * 1024 * 1024)
+        .maxSizeBytes(128L * 1024 * 1024)
         .build().also { sharedDiskCache = it }
 
     private fun memoryCache(app: Context): MemoryCache = sharedMemoryCache ?: MemoryCache.Builder(app)
-        .maxSizePercent(0.20)
+        .maxSizePercent(0.25)
         .build().also { sharedMemoryCache = it }
 
     fun get(context: Context, http: Boolean): ImageLoader = synchronized(this) {
@@ -216,7 +219,8 @@ private object ArtworkLoaders {
                 .okHttpClient { Network.client(http) }
                 .diskCache { diskCache(app) }
                 .memoryCache { memoryCache(app) }
-                .crossfade(true)
+                .allowRgb565(true)
+                .crossfade(120)
                 .build()
         }
     }
@@ -226,46 +230,65 @@ private val PrismBackgroundColors = listOf(Ink, Color(0xFF101216), Color(0xFF172
 
 @Composable
 internal fun Prism(modifier: Modifier = Modifier, accent: Color = Glacier) {
-    val bandPath = remember { Path() }
-    Canvas(modifier) {
-        val w = size.width
-        val h = size.height
-        drawRect(
-            Brush.linearGradient(
+    Box(
+        modifier.drawWithCache {
+            val w = size.width
+            val h = size.height
+            val bgBrush = Brush.linearGradient(
                 PrismBackgroundColors,
-                start = Offset.Zero, end = Offset(w * .92f, h * .76f)
+                start = Offset.Zero,
+                end = Offset(w * .92f, h * .76f)
             )
-        )
-        for (index in 0..3) {
-            val x = w * (.39f + index * .155f)
-            val tip = x + w * .32f
-            bandPath.rewind()
-            bandPath.moveTo(x - w * .11f, h)
-            bandPath.lineTo(x + w * .03f, 0f)
-            bandPath.lineTo(tip, 0f)
-            bandPath.lineTo(tip - w * .22f, h)
-            bandPath.close()
-            drawPath(
-                bandPath,
-                Brush.linearGradient(
+            val strokePx = 1.1.dp.toPx()
+            val lineColor = accent.copy(alpha = .22f)
+            val bands = Array(4) { index ->
+                val x = w * (.39f + index * .155f)
+                val tip = x + w * .32f
+                val path = Path().apply {
+                    moveTo(x - w * .11f, h)
+                    lineTo(x + w * .03f, 0f)
+                    lineTo(tip, 0f)
+                    lineTo(tip - w * .22f, h)
+                    close()
+                }
+                val brush = Brush.linearGradient(
                     listOf(accent.copy(alpha = .03f), accent.copy(alpha = .22f - index * .03f), Ink.copy(alpha = .22f)),
-                    start = Offset(x, h * .89f), end = Offset(tip, h * .19f)
+                    start = Offset(x, h * .89f),
+                    end = Offset(tip, h * .19f)
                 )
-            )
-            drawLine(accent.copy(alpha = .22f), Offset(x - w * .11f, h), Offset(x + w * .03f, 0f), 1.1.dp.toPx())
+                Triple(path, brush, Offset(x - w * .11f, h) to Offset(x + w * .03f, 0f))
+            }
+            onDrawBehind {
+                drawRect(bgBrush)
+                for ((path, brush, line) in bands) {
+                    drawPath(path, brush)
+                    drawLine(lineColor, line.first, line.second, strokePx)
+                }
+            }
         }
-    }
+    )
 }
 
 @Composable
 internal fun BoxScope.SpotlightBackdrop(title: Title, floor: Color) {
     Prism(Modifier.matchParentSize())
-    val hasBackdrop = title.backdrop.isNotBlank()
-    Artwork(
-        title.backdrop.ifBlank { title.poster }, title.allowHttp,
-        Modifier.align(Alignment.CenterEnd).fillMaxWidth(if (hasBackdrop) 1f else .64f).fillMaxHeight(),
-        alignment = Alignment.CenterEnd
-    )
+    val target = Triple(title.backdrop.ifBlank { title.poster }, title.backdrop.isNotBlank(), title.allowHttp)
+    Crossfade(
+        targetState = target,
+        animationSpec = tween(350),
+        modifier = Modifier.matchParentSize(),
+        label = "spotlightBackdrop"
+    ) { (artworkUrl, hasBackdrop, allowHttp) ->
+        Box(Modifier.fillMaxSize()) {
+            if (artworkUrl.isNotBlank()) {
+                Artwork(
+                    artworkUrl, allowHttp,
+                    Modifier.align(Alignment.CenterEnd).fillMaxWidth(if (hasBackdrop) 1f else .64f).fillMaxHeight(),
+                    alignment = Alignment.CenterEnd
+                )
+            }
+        }
+    }
     Box(Modifier.matchParentSize().background(BackdropHorizontalGradient))
     val floorGradient = remember(floor) {
         Brush.verticalGradient(

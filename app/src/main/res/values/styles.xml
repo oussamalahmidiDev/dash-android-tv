@@ -2,7 +2,7 @@
     <color name="dash_splash_background">#000000</color>
     <style name="Theme.Afterglow.Base" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@drawable/dash_splash</item>
-        <item name="android:colorAccent">#B8DFFF</item>
+        <item name="android:colorAccent">#F6F7FA</item>
     </style>
     <style name="Theme.Afterglow" parent="Theme.Afterglow.Base" />
 </resources>
