@@ -1,6 +1,8 @@
 .gradle/
 .kotlin/
 **/build/
+macos/.build/
+macos/dist/
 local.properties
 *.jks
 *.keystore

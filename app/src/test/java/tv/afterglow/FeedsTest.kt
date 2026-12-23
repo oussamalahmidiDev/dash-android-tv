@@ -111,4 +111,62 @@ class FeedsTest {
         assertTrue(shelves.any { it.id == "addon1/movie/top" })
         assertFalse(shelves.any { it.id == "addon2/movie/trending" })
     }
+
+    @Test fun parsesM3uHttpHeadersFromExtinfExtvlcoptAndPipeSuffix() {
+        val entries = parseM3u(
+            """
+            #EXTM3U
+            #EXTINF:-1 tvg-id="2MMonde.ma@SD" http-referrer="http://www.radio2m.ma/" http-user-agent="AttrAgent/1.0" group-title="General",2M Monde
+            #EXTVLCOPT:http-user-agent=Mozilla/5.0 Firefox/134.0
+            #EXTVLCOPT:http-origin=https://snrtlive.ma
+            https://cdn.example.test/2m_monde.m3u8
+            #EXTINF:-1 tvg-id="AlAoula.ma@HD" group-title="Morocco",Al Aoula HD
+            https://cdn.example.test/al_aoula.m3u8|Referer=https%3A%2F%2Fsnrtlive.ma%2F&User-Agent=CustomPlayer%2F2.0
+            """.trimIndent().reader(), base
+        )
+        assertEquals(2, entries.size)
+        assertEquals("http://www.radio2m.ma/", entries[0].headers["Referer"])
+        assertEquals("Mozilla/5.0 Firefox/134.0", entries[0].headers["User-Agent"])
+        assertEquals("https://snrtlive.ma", entries[0].headers["Origin"])
+        assertEquals("https://cdn.example.test/al_aoula.m3u8", entries[1].url)
+        assertEquals("application/x-mpegURL", entries[1].mime)
+        assertEquals("https://snrtlive.ma/", entries[1].headers["Referer"])
+        assertEquals("CustomPlayer/2.0", entries[1].headers["User-Agent"])
+    }
+
+    @Test fun mergesMultiplePlaylistsWithPerPlaylistHttpToggleAndDeduplication() {
+        val p1 = Playlist("https://iptv-org.github.io/iptv/index.m3u", allowHttp = false, enabled = true)
+        val p2 = Playlist("https://custom.example/morocco.m3u", allowHttp = true, enabled = true)
+        val p3 = Playlist("https://disabled.example/extra.m3u", allowHttp = true, enabled = false)
+        val sharedOld = FeedEntry("shared-id", "2M", "https://old.example/2m.m3u8", "General", "2M.ma")
+        val sharedNew = FeedEntry("shared-id", "2M", "http://new.example/2m.m3u8", "General", "2M.ma",
+            headers = mapOf("Referer" to "https://2m.ma/"))
+        val alAoula = FeedEntry("alaoula-id", "Al Aoula", "http://snrt.example/alaoula.m3u8", "Morocco", "AlAoula.ma")
+        val disabledEntry = FeedEntry("disabled-id", "Hidden Feed", "http://off.example/live.m3u8", "General")
+
+        val prog1 = Program("2M.ma", 2000L, 3000L, "Evening News")
+        val prog2 = Program("AlAoula.ma", 1000L, 2000L, "Morning Show")
+
+        val local = LocalLibrary(
+            feeds = listOf(
+                ImportedPlaylist(p1, listOf(sharedOld), listOf(prog1)),
+                ImportedPlaylist(p2, listOf(sharedNew, alAoula), listOf(prog2)),
+                ImportedPlaylist(p3, listOf(disabledEntry), emptyList())
+            ),
+            groups = mapOf("Morocco" to Kind.LIVE)
+        )
+
+        assertEquals(2, local.entries.size)
+        assertEquals(listOf("shared-id", "alaoula-id"), local.entries.map(FeedEntry::id))
+        assertEquals("http://new.example/2m.m3u8", local.entryIndex["shared-id"]?.url)
+        assertEquals("https://2m.ma/", local.entryIndex["shared-id"]?.headers?.get("Referer"))
+        assertTrue(local.allowHttpFor("shared-id"))
+        assertTrue(local.allowHttpFor("alaoula-id"))
+        assertFalse(local.allowHttpFor("unknown"))
+        assertNull(local.entryIndex["disabled-id"])
+        assertEquals(listOf(prog2, prog1), local.guide)
+        assertEquals(2, local.liveTitles.size)
+        assertEquals("IPTV.org", p1.displayName)
+        assertEquals("morocco.m3u · custom.example", p2.displayName)
+    }
 }

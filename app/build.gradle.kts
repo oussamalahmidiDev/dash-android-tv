@@ -13,8 +13,8 @@ android {
         applicationId = "tv.afterglow"
         minSdk = 26
         targetSdk = 36
-        versionCode = 35
-        versionName = "3.0.0"
+        versionCode = 36
+        versionName = "3.0.1"
     }
     buildFeatures { compose = true }
     flavorDimensions += "device"
@@ -84,6 +84,7 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:$media3")
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
     implementation("androidx.media3:media3-ui:$media3")
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
     implementation("com.frostwire:jlibtorrent:2.0.12.9")
     listOf("arm", "arm64", "x86", "x86_64").forEach {
         torrentJni("com.frostwire:jlibtorrent-android-$it:2.0.12.9")

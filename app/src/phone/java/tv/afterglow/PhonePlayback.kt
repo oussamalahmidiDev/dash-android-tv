@@ -7,6 +7,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.os.SystemClock
 import android.util.Log
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -60,11 +61,13 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -184,7 +187,30 @@ internal fun PlaybackScreen(
     val selection = remember(activeSource, retry) { Channel<TorrentVideo>(capacity = 1) }
     var engine by remember { mutableStateOf<TorrentEngine?>(null) }
     var resumePosition by remember(request.token) { mutableLongStateOf(request.resume) }
+    val triedSources = remember(request.title.key, request.episode?.id) { mutableStateListOf<Source>() }
+    var autoFallbacksUsed by remember(request.title.key, request.episode?.id) { mutableIntStateOf(0) }
     val stop = { engine?.cancel(); onExit() }
+    val nextFallback = if (request.title.kind != Kind.LIVE) {
+        model.nextFallbackSource(activeSource, triedSources.toList())
+    } else null
+
+    LaunchedEffect(problem, model.playerSources, model.loadingPlayerSources, model.autoFallbackSource) {
+        if (problem != null && request.title.kind != Kind.LIVE) {
+            if (triedSources.none { it.matchesSavedSource(activeSource) }) {
+                triedSources.add(activeSource)
+            }
+            if (model.playerSources.isEmpty() && !model.loadingPlayerSources) {
+                model.loadSourcesForPlayer(request.title, request.episode)
+            } else if (model.autoFallbackSource && autoFallbacksUsed < 4) {
+                val candidate = model.nextFallbackSource(activeSource, triedSources.toList())
+                if (candidate != null) {
+                    autoFallbacksUsed++
+                    triedSources.add(candidate)
+                    model.switchPlayerSource(candidate, resumePosition)
+                }
+            }
+        }
+    }
 
     BackHandler(enabled = prepared == null && !minimized) {
         if (problem == null) minimize() else stop()
@@ -259,6 +285,9 @@ internal fun PlaybackScreen(
                     sources = model.playerSources,
                     loadingSources = model.loadingPlayerSources,
                     p2p = model.p2p,
+                    triedSources = triedSources,
+                    autoFallbacksUsed = autoFallbacksUsed,
+                    onConsumeAutoFallback = { autoFallbacksUsed++ },
                     loadSources = { model.loadSourcesForPlayer(request.title, request.episode) },
                     onSwitchSourceAt = model::switchPlayerSource,
                     model = model,
@@ -331,6 +360,7 @@ internal fun PlaybackScreen(
                     }
                 }
             } else {
+                val torrentStats = engine?.stats?.collectAsState()?.value
                 Column(
                     Modifier.align(Alignment.Center).padding(horizontal = 28.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -340,9 +370,33 @@ internal fun PlaybackScreen(
                         Heading(request.episode?.name ?: request.title.name, size = 24)
                         Muted(error, size = 14)
                         Spacer(Modifier.height(4.dp))
-                        PhoneAction("Try again", TvGlyph.RETRY, primary = true) { retry++ }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PhoneAction("Try again", TvGlyph.RETRY, primary = nextFallback == null) { retry++ }
+                            if (nextFallback != null) {
+                                PhoneAction("Try next source", TvGlyph.SKIP_NEXT, primary = true) {
+                                    if (triedSources.none { it.matchesSavedSource(activeSource) }) triedSources.add(activeSource)
+                                    triedSources.add(nextFallback)
+                                    model.switchPlayerSource(nextFallback, resumePosition)
+                                }
+                            } else if (request.title.kind != Kind.LIVE) {
+                                PhoneAction("Choose source", TvGlyph.GRID) { model.changeSource() }
+                            }
+                        }
                     } else {
                         LoadingIndicator(null, Modifier.size(34.dp))
+                        if (torrentStats != null) {
+                            val parts = buildList {
+                                if (torrentStats.seeds > 0) add("${torrentStats.seeds} seeds")
+                                if (torrentStats.peers > 0) add("${torrentStats.peers} peers")
+                                if (torrentStats.downloadBytesPerSec > 0L) add(formatDownloadSpeed(torrentStats.downloadBytesPerSec))
+                            }
+                            if (parts.isNotEmpty()) {
+                                Muted(parts.joinToString(" · "), size = 12)
+                            }
+                        }
                     }
                 }
             }
@@ -367,6 +421,9 @@ private fun PhoneVideo(
     sources: List<Source>,
     loadingSources: Boolean,
     p2p: Boolean,
+    triedSources: MutableList<Source>,
+    autoFallbacksUsed: Int,
+    onConsumeAutoFallback: () -> Unit,
     loadSources: () -> Unit,
     onSwitchSourceAt: (Source, Long) -> Unit,
     model: AfterglowViewModel,
@@ -390,7 +447,7 @@ private fun PhoneVideo(
         live && model.local.liveTitles.size > 1
     }
     val player = remember(prepared) {
-        makePlayer(context, prepared, initialPosition.takeUnless { live } ?: C.TIME_UNSET, model.audioPassthrough)
+        makePlayer(context, prepared, initialPosition.takeUnless { live } ?: C.TIME_UNSET, model.audioPassthrough, live = live)
     }
     var videoSize by remember(player) { mutableStateOf(VideoSize.UNKNOWN) }
     val quality = remember(videoSize, activeSource) {
@@ -403,9 +460,14 @@ private fun PhoneVideo(
             else -> sourceQuality(activeSource)
         }
     }
+    val isOfflineFile = activeSource.url?.startsWith("file://", ignoreCase = true) == true
     val playbackYear = remember(request.title, request.episode) { playbackYear(request) }
-    val subtitleParts = remember(playbackYear, quality) {
-        listOfNotNull(playbackYear, quality?.takeIf(String::isNotBlank))
+    val subtitleParts = remember(playbackYear, quality, isOfflineFile) {
+        listOfNotNull(
+            if (isOfflineFile) "Offline" else null,
+            playbackYear,
+            quality?.takeIf(String::isNotBlank)
+        )
     }
 
     var playing by remember { mutableStateOf(false) }
@@ -422,6 +484,10 @@ private fun PhoneVideo(
     var trackType by remember { mutableStateOf<Int?>(null) }
     var showSourcePicker by remember { mutableStateOf(false) }
     var showSubtitlePicker by remember { mutableStateOf(false) }
+    var showSubtitleSyncBar by remember { mutableStateOf(false) }
+    var audioDecisionApplied by remember(request.token) { mutableStateOf(false) }
+    var upNextDismissed by remember(request.token) { mutableStateOf(false) }
+    var upNextCountdown by remember(request.token) { mutableIntStateOf(10) }
     var ended by remember { mutableStateOf(false) }
     var hasPlayed by remember { mutableStateOf(false) }
     var scrubbingPosition by remember(player) { mutableStateOf<Float?>(null) }
@@ -661,6 +727,82 @@ private fun PhoneVideo(
         }
     }
 
+    LaunchedEffect(tracks, stage, audioDecisionApplied, model.defaultAudioLanguage) {
+        if (audioDecisionApplied) return@LaunchedEffect
+        val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        if (audioGroups.isEmpty()) return@LaunchedEffect
+        audioDecisionApplied = true
+        val preferredAudio = model.defaultAudioLanguage
+        if (preferredAudio.isBlank() || preferredAudio.equals("Auto", ignoreCase = true)) return@LaunchedEffect
+        val options = buildList {
+            audioGroups.forEach { group ->
+                for (index in 0 until group.length) {
+                    if (group.isTrackSupported(index)) {
+                        val format = group.getTrackFormat(index)
+                        val lang = format.language?.takeUnless { it.isBlank() || it == "und" }?.let(::normalizeLanguage).orEmpty()
+                        add(
+                            TrackOption(
+                                label = formatAudioTrackLabel(format, index),
+                                selected = group.isTrackSelected(index),
+                                override = androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, listOf(index)),
+                                language = lang,
+                                trackIndex = index
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        val matched = findMatchingAudioTrack(options, preferredAudio)
+        if (matched != null && !matched.selected && matched.override != null) {
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .addOverride(matched.override)
+                .build()
+        }
+    }
+
+    val nextFallback = remember(error, sources, activeSource, triedSources.size, live) {
+        if (error != null && !live) model.nextFallbackSource(activeSource, triedSources.toList()) else null
+    }
+    LaunchedEffect(error, sources, loadingSources, model.autoFallbackSource) {
+        if (error != null && !live) {
+            if (triedSources.none { it.matchesSavedSource(activeSource) }) {
+                triedSources.add(activeSource)
+            }
+            if (sources.isEmpty() && !loadingSources) {
+                loadSources()
+            } else if (model.autoFallbackSource && !hasPlayed && autoFallbacksUsed < 4) {
+                val candidate = model.nextFallbackSource(activeSource, triedSources.toList())
+                if (candidate != null) {
+                    onConsumeAutoFallback()
+                    triedSources.add(candidate)
+                    onSwitchSourceAt(candidate, position.takeIf { it > 0L } ?: initialPosition)
+                }
+            }
+        }
+    }
+
+    val showUpNext = !live && !minimized && nextEpisode != null && duration >= 90_000L &&
+        position > 0L && (duration - position) in 1L..35_000L && !upNextDismissed && !ended &&
+        error == null && trackType == null && !showSourcePicker && !showSubtitlePicker && !showSubtitleSyncBar
+
+    LaunchedEffect(showUpNext, playing, nextEpisode) {
+        val targetEpisode = nextEpisode
+        if (!showUpNext || targetEpisode == null) {
+            upNextCountdown = 10
+            return@LaunchedEffect
+        }
+        while (upNextCountdown > 0) {
+            delay(1_000L)
+            if (playing) upNextCountdown--
+        }
+        if (!upNextDismissed) {
+            model.autoPlayNextEpisode(request.title, targetEpisode)
+        }
+    }
+
     fun showControls() {
         visible = true
         activity++
@@ -721,6 +863,24 @@ private fun PhoneVideo(
     }
 
     DisposableEffect(player, lifecycle) {
+        val liveRecovery = LiveRecoveryBudget()
+        var liveRecoveryJob: Job? = null
+        var liveHealthyJob: Job? = null
+        fun scheduleLiveRecovery(reason: String): Boolean {
+            if (!live) return false
+            val delayMs = liveRecovery.nextDelayMs(SystemClock.elapsedRealtime()) ?: return false
+            Log.w("AfterglowTorrent", "[LIVE_RECOVER] reason=$reason, delay=${delayMs}ms")
+            error = null
+            liveHealthyJob?.cancel()
+            liveRecoveryJob?.cancel()
+            liveRecoveryJob = coroutineScope.launch {
+                delay(delayMs)
+                player.seekToDefaultPosition()
+                player.prepare()
+                player.playWhenReady = true
+            }
+            return true
+        }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 player.pause()
@@ -735,6 +895,15 @@ private fun PhoneVideo(
                     hasPlayed = true
                     latestStarted()
                 }
+                if (live) {
+                    liveHealthyJob?.cancel()
+                    if (isPlaying) {
+                        liveHealthyJob = coroutineScope.launch {
+                            delay(5_000L)
+                            liveRecovery.reset()
+                        }
+                    }
+                }
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -744,6 +913,7 @@ private fun PhoneVideo(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 stage = playbackState
                 if (playbackState == Player.STATE_ENDED) {
+                    if (scheduleLiveRecovery("STATE_ENDED")) return
                     ended = true
                     latestRecord(0, player.duration, true)
                     showControls()
@@ -751,6 +921,9 @@ private fun PhoneVideo(
             }
 
             override fun onPlayerError(problem: PlaybackException) {
+                if (live && isRecoverableLiveError(problem.errorCode, playbackHttpStatusCode(problem))) {
+                    if (scheduleLiveRecovery("ERROR_${problem.errorCode}")) return
+                }
                 error = problem
                 trackType = null
                 showSourcePicker = false
@@ -785,6 +958,8 @@ private fun PhoneVideo(
         }
         player.addListener(listener)
         onDispose {
+            liveRecoveryJob?.cancel()
+            liveHealthyJob?.cancel()
             lifecycle.removeObserver(observer)
             if (hasPlayed || player.currentPosition > 0) latestRecord(player.currentPosition, player.duration, ended)
             player.removeListener(listener)
@@ -832,12 +1007,13 @@ private fun PhoneVideo(
         trackType = null
         showSourcePicker = false
         showSubtitlePicker = false
+        showSubtitleSyncBar = false
         if (!minimized) showControls()
     }
 
-    LaunchedEffect(minimized, visible, playing, activity, trackType, showSourcePicker, showSubtitlePicker, error, scrubbingPosition) {
+    LaunchedEffect(minimized, visible, playing, activity, trackType, showSourcePicker, showSubtitlePicker, showSubtitleSyncBar, error, scrubbingPosition) {
         if (!minimized && visible && playing && trackType == null && !showSourcePicker &&
-            !showSubtitlePicker && error == null && scrubbingPosition == null
+            !showSubtitlePicker && !showSubtitleSyncBar && error == null && scrubbingPosition == null
         ) {
             delay(5_000)
             visible = false
@@ -846,6 +1022,7 @@ private fun PhoneVideo(
 
     BackHandler(!minimized) {
         when {
+            showSubtitleSyncBar -> showSubtitleSyncBar = false
             showSubtitlePicker -> showSubtitlePicker = false
             showSourcePicker -> showSourcePicker = false
             trackType != null -> trackType = null
@@ -1142,7 +1319,24 @@ private fun PhoneVideo(
                             fontSize = 14.sp,
                             textAlign = TextAlign.Center
                         )
-                        PhoneAction("Retry", TvGlyph.RETRY, primary = true, onClick = retry)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PhoneAction("Retry", TvGlyph.RETRY, primary = nextFallback == null, onClick = retry)
+                            if (nextFallback != null) {
+                                PhoneAction("Try next source", TvGlyph.SKIP_NEXT, primary = true) {
+                                    if (triedSources.none { it.matchesSavedSource(activeSource) }) triedSources.add(activeSource)
+                                    triedSources.add(nextFallback)
+                                    onSwitchSourceAt(nextFallback, position.takeIf { it > 0L } ?: initialPosition)
+                                }
+                            } else if (!live) {
+                                PhoneAction("Choose source", TvGlyph.GRID) {
+                                    showSourcePicker = true
+                                    loadSources()
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1264,8 +1458,141 @@ private fun PhoneVideo(
             }
         }
 
+        val upNextEpisode = nextEpisode
+        if (showUpNext && upNextEpisode != null) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .safeDrawingPadding()
+                    .padding(horizontal = 16.dp, vertical = if (visible) 120.dp else 18.dp)
+                    .widthIn(max = 320.dp),
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xEB14161B),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                shadowElevation = 12.dp
+            ) {
+                Column(
+                    Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Up Next in ${upNextCountdown}s",
+                            color = Glacier,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        PhoneIconAction(TvGlyph.CLOSE, "Dismiss up next", size = 26.dp) {
+                            upNextDismissed = true
+                        }
+                    }
+                    Text(
+                        "${episodeShortLabel(upNextEpisode)} · ${upNextEpisode.name}",
+                        color = Porcelain,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    PhoneAction("Play next episode", TvGlyph.SKIP_NEXT, Modifier.fillMaxWidth(), primary = true) {
+                        upNextDismissed = true
+                        model.autoPlayNextEpisode(request.title, upNextEpisode)
+                    }
+                }
+            }
+        }
+
+        if (showSubtitleSyncBar) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .safeDrawingPadding()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xEC14161B),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                shadowElevation = 10.dp
+            ) {
+                Column(
+                    Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("Subtitle Sync", color = Fog, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text(formatSubtitleDelay(subtitleDelayMs), color = Porcelain, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf("-0.5s" to -500L, "-0.1s" to -100L, "0s" to 0L, "+0.1s" to 100L, "+0.5s" to 500L).forEach { (label, delta) ->
+                            Surface(
+                                onClick = { adjustSubtitleDelay(delta) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = Slate
+                            ) {
+                                Text(
+                                    label,
+                                    color = Porcelain,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = { showSubtitleSyncBar = false },
+                            shape = RoundedCornerShape(14.dp),
+                            color = Porcelain
+                        ) {
+                            Text(
+                                "Done",
+                                color = Ink,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (stage == Player.STATE_BUFFERING && activeError == null && trackType == null && !showSourcePicker && !showSubtitlePicker) {
-            LoadingIndicator(null, Modifier.align(Alignment.Center).size(36.dp))
+            val torrentStats = prepared.engine?.stats?.collectAsState()?.value
+            Column(
+                Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                LoadingIndicator(null, Modifier.size(36.dp))
+                if (torrentStats != null) {
+                    val parts = buildList {
+                        if (torrentStats.seeds > 0) add("${torrentStats.seeds} seeds")
+                        if (torrentStats.peers > 0) add("${torrentStats.peers} peers")
+                        if (torrentStats.downloadBytesPerSec > 0L) add(formatDownloadSpeed(torrentStats.downloadBytesPerSec))
+                    }
+                    if (parts.isNotEmpty()) {
+                        Surface(shape = CircleShape, color = Ink.copy(alpha = 0.72f)) {
+                            Text(
+                                parts.joinToString(" · "),
+                                color = Porcelain,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         if (showSubtitlePicker) {
@@ -1279,6 +1606,11 @@ private fun PhoneVideo(
                 onSelectEmbedded = { selectEmbeddedSubtitle(it) },
                 onDisable = { disableSubtitles() },
                 onAdjustDelay = ::adjustSubtitleDelay,
+                onOpenLiveSync = {
+                    showSubtitlePicker = false
+                    visible = false
+                    showSubtitleSyncBar = true
+                },
                 close = { showSubtitlePicker = false; showControls() }
             )
         }
@@ -1409,6 +1741,7 @@ private fun SubtitleBottomSheet(
     onSelectEmbedded: (TrackOption) -> Unit,
     onDisable: () -> Unit,
     onAdjustDelay: (Long) -> Unit,
+    onOpenLiveSync: () -> Unit,
     close: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1495,7 +1828,25 @@ private fun SubtitleBottomSheet(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text("Timing Delay", color = Fog, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            Text(formatSubtitleDelay(subtitleDelayMs), color = Porcelain, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(formatSubtitleDelay(subtitleDelayMs), color = Porcelain, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Surface(
+                                    onClick = onOpenLiveSync,
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Porcelain.copy(alpha = 0.14f)
+                                ) {
+                                    Text(
+                                        "Live sync",
+                                        color = Porcelain,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
                         }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1729,13 +2080,13 @@ private fun SourceBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     itemsIndexed(sources, key = { index, s -> s.provider + s.label + index }) { _, s ->
-                        val isSelected = s == currentSource
+                        val isSelected = s.matchesSavedSource(currentSource)
                         val transport = if (s.url != null) "Direct" else if (p2p) "Torrent" else "Torrent off"
-                        val preferredTag = "Preferred".takeIf {
-                            sourceQuality(s)?.equals(preferredQuality, ignoreCase = true) == true
-                        }
-                        val desc = listOfNotNull(s.provider, transport, preferredTag, s.description.trim().takeIf(String::isNotBlank))
-                            .joinToString(" · ")
+                        val matchesQuality = sourceQuality(s)?.equals(preferredQuality, ignoreCase = true) == true
+                        val seeds = remember(s) { s.seedCount() }
+                        val size = remember(s) { s.fileSize() }
+                        val origin = remember(s) { s.originName() }
+                        val headline = remember(s) { s.cleanedReleaseTitle().ifBlank { s.label } }
                         Box(
                             Modifier
                                 .fillMaxWidth()
@@ -1756,12 +2107,46 @@ private fun SourceBottomSheet(
                             ) {
                                 Glyph(if (isSelected) TvGlyph.CHECK else TvGlyph.RADIO, Porcelain, Modifier.size(17.dp))
                                 SourceHealthDot(s, inverted = false)
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        s.label, color = Porcelain, fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(desc, color = Fog, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Text(
+                                            headline, color = Porcelain, fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (matchesQuality) {
+                                            Glyph(TvGlyph.STAR_FILLED, Porcelain, Modifier.size(11.dp))
+                                        }
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(9.dp)
+                                    ) {
+                                        if (seeds != null) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                Glyph(TvGlyph.PEERS, Fog, Modifier.size(11.dp))
+                                                Text("$seeds", color = Fog, fontSize = 11.sp, maxLines = 1)
+                                            }
+                                        }
+                                        if (size != null) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                Glyph(TvGlyph.STORAGE, Fog, Modifier.size(11.dp))
+                                                Text(size, color = Fog, fontSize = 11.sp, maxLines = 1)
+                                            }
+                                        }
+                                        val sourceText = origin ?: transport
+                                        Row(
+                                            Modifier.weight(1f, fill = false),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Glyph(TvGlyph.SERVER, Fog, Modifier.size(11.dp))
+                                            Text(sourceText, color = Fog, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
                                 }
                             }
                         }

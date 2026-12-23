@@ -10,12 +10,12 @@ Run Gradle with Java 21 and the pre-populated `toolchain/gradle-user` cache:
 ```bash
 GRADLE_USER_HOME=/Users/olahmidi/Documents/Codex/2026-11-09/i-w/work/toolchain/gradle-user \
 JAVA_HOME=/Users/olahmidi/Library/Java/JavaVirtualMachines/corretto-21.0.9/Contents/Home \
-./gradlew testDebugUnitTest --offline
+./gradlew testTvDebugUnitTest testPhoneDebugUnitTest --offline
 ```
 
-To compile and package the signed release APK (matching the installed TV certificate `CN=Afterglow Personal Release`), pass `AFTERGLOW_KEYSTORE` and `AFTERGLOW_STORE_PASSWORD` from `../toolchain/signing/` and run `assembleRelease`.
+To compile and package the signed TV release APK (matching the installed TV certificate `CN=Afterglow Personal Release`), pass `AFTERGLOW_KEYSTORE` and `AFTERGLOW_STORE_PASSWORD` from `../toolchain/signing/` and run `assembleTvRelease`.
 
-When finishing a task that modifies app code, build `assembleRelease` (`app/build/outputs/apk/release/app-release.apk`) and expose it over HTTP on the Mac's local LAN IP (e.g., `python3 -m http.server` serving `app/build/outputs/apk/release/`) so the user can enter the URL in Downloader Link Shortener.
+When finishing a task that modifies app code, build `assembleTvRelease` (`app/build/outputs/apk/tv/release/app-tv-release.apk`) and install it directly onto the Android TV over ADB (`/opt/homebrew/bin/adb connect 192.168.1.61:5555 && /opt/homebrew/bin/adb -s 192.168.1.61:5555 install -r app/build/outputs/apk/tv/release/app-tv-release.apk`).
 
 ## Source Map (`app/src/main/java/tv/afterglow/`)
 

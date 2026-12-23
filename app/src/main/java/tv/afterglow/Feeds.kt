@@ -49,8 +49,37 @@ private val episodePattern = Regex("""^(.+?)[\s._-]+S(\d{1,3})E(\d{1,4})(?!\d)[\
 private val dotUnderscoreRegex = Regex("[._]+")
 internal const val OTHER_GROUP = "Other channels"
 
+private val blockedM3uHeaders = setOf("host", "content-length", "connection", "transfer-encoding")
+
+private fun sanitizeM3uHeader(name: String, rawValue: String): Pair<String, String>? {
+    val cleanName = name.trim()
+    val cleanValue = rawValue.trim()
+    if (cleanName.isEmpty() || cleanValue.isEmpty()) return null
+    if (cleanName.lowercase(Locale.ROOT) in blockedM3uHeaders) return null
+    if (cleanName.any { it == '\r' || it == '\n' } || cleanValue.any { it == '\r' || it == '\n' }) return null
+    return cleanName to cleanValue
+}
+
+private fun canonicalM3uHeaderName(rawKey: String): String? = when (rawKey.trim().lowercase(Locale.ROOT)) {
+    "http-referrer", "http-referer", "referrer", "referer" -> "Referer"
+    "http-user-agent", "user-agent" -> "User-Agent"
+    "http-origin", "origin" -> "Origin"
+    else -> null
+}
+
+private fun decodePipeHeaderValue(value: String): String = try {
+    java.net.URLDecoder.decode(value, "UTF-8")
+} catch (_: Exception) {
+    value
+}
+
 internal fun parseM3u(reader: Reader, base: HttpUrl): List<FeedEntry> {
-    data class Pending(val name: String, val attrs: Map<String, String>, val group: String = "")
+    data class Pending(
+        val name: String,
+        val attrs: Map<String, String>,
+        val group: String = "",
+        val headers: Map<String, String> = emptyMap()
+    )
     var pending: Pending? = null
     var header = false
     val found = linkedMapOf<String, FeedEntry>()
@@ -75,22 +104,55 @@ internal fun parseM3u(reader: Reader, base: HttpUrl): List<FeedEntry> {
                 }
                 val name = (if (comma >= 0) line.substring(comma + 1).trim() else "")
                     .ifEmpty { attrs["tvg-name"].orEmpty() }
-                pending = Pending(name, attrs)
+                val attrHeaders = buildMap {
+                    attrs.forEach { (k, v) ->
+                        val canonical = canonicalM3uHeaderName(k) ?: return@forEach
+                        sanitizeM3uHeader(canonical, v)?.let { (hn, hv) -> put(hn, hv) }
+                    }
+                }
+                pending = Pending(name, attrs, headers = attrHeaders)
             }
             line.startsWith("#EXTGRP:", true) -> pending = pending?.copy(group = line.substringAfter(':').trim())
+            line.startsWith("#EXTVLCOPT:", true) -> {
+                val opt = line.substringAfter(':').trim()
+                val eq = opt.indexOf('=')
+                if (eq > 0 && pending != null) {
+                    val canonical = canonicalM3uHeaderName(opt.substring(0, eq))
+                    if (canonical != null) {
+                        sanitizeM3uHeader(canonical, opt.substring(eq + 1))?.let { (hn, hv) ->
+                            pending = pending?.copy(headers = pending!!.headers + (hn to hv))
+                        }
+                    }
+                }
+            }
             line.startsWith("#") -> Unit
             else -> {
                 val entry = pending
                 pending = null
                 if (entry == null || entry.name.isBlank()) return@forEach
-                val url = base.resolve(line)?.takeIf { it.username.isEmpty() && it.password.isEmpty() }
+                val pipeIdx = line.indexOf('|')
+                val rawStreamUrl = if (pipeIdx > 0) line.substring(0, pipeIdx).trim() else line
+                val pipeHeaders = if (pipeIdx > 0) {
+                    buildMap {
+                        line.substring(pipeIdx + 1).split('&').forEach { pair ->
+                            val eq = pair.indexOf('=')
+                            if (eq > 0) {
+                                val canonical = canonicalM3uHeaderName(pair.substring(0, eq)) ?: return@forEach
+                                val decoded = decodePipeHeaderValue(pair.substring(eq + 1))
+                                sanitizeM3uHeader(canonical, decoded)?.let { (hn, hv) -> put(hn, hv) }
+                            }
+                        }
+                    }
+                } else emptyMap()
+                val url = base.resolve(rawStreamUrl)?.takeIf { it.username.isEmpty() && it.password.isEmpty() }
                     ?: return@forEach
                 val group = entry.attrs["group-title"].orEmpty().ifBlank { entry.group.ifBlank { OTHER_GROUP } }
                 val channel = entry.attrs["tvg-id"].orEmpty().trim()
                 val id = digest("$group\u0000${entry.name}\u0000$channel\u0000${url.host}${url.encodedPath.substringAfterLast('/')}")
                 val logo = entry.attrs["tvg-logo"].orEmpty().takeIf(String::isNotBlank)
                     ?.let(base::resolve)?.toString().orEmpty()
-                found[id] = FeedEntry(id, entry.name, url.toString(), group, channel, logo, guessMime(url))
+                val mergedHeaders = entry.headers + pipeHeaders
+                found[id] = FeedEntry(id, entry.name, url.toString(), group, channel, logo, guessMime(url), mergedHeaders)
                 if (found.size > 100_000) throw FeedError("The playlist exceeds 100,000 entries.")
             }
         }
@@ -115,18 +177,25 @@ internal fun guessMime(url: HttpUrl): String? = when (url.encodedPath.substringA
     }
 }
 
-internal fun playlistTitles(source: Playlist, entries: List<FeedEntry>): List<Title> {
+internal fun playlistTitles(source: Playlist, entries: List<FeedEntry>): List<Title> =
+    playlistTitles(source.groups, entries) { source.allowHttp }
+
+internal fun playlistTitles(
+    groups: Map<String, Kind>,
+    entries: List<FeedEntry>,
+    allowHttp: (String) -> Boolean = { false }
+): List<Title> {
     val episodes = linkedMapOf<Pair<String, String>, MutableList<Pair<FeedEntry, Episode>>>()
     val showNames = mutableMapOf<Pair<String, String>, String>()
     val singles = mutableListOf<Title>()
     for (entry in entries) {
-        val kind = source.groups[entry.group] ?: Kind.LIVE
+        val kind = groups[entry.group] ?: Kind.LIVE
         if (kind == Kind.HIDDEN) continue
         val match = episodePattern.matchEntire(entry.title).takeIf { kind == Kind.SERIES }
         if (match == null) {
             val standalone = if (kind == Kind.SERIES) listOf(Episode(entry.id, entry.title)) else emptyList()
             singles += Title("iptv:${entry.id}", kind, entry.title, entry.image, provider = "IPTV",
-                group = entry.group, episodes = standalone, allowHttp = source.allowHttp, iptv = true)
+                group = entry.group, episodes = standalone, allowHttp = allowHttp(entry.id), iptv = true)
         } else {
             val (show, season, number, label) = match.destructured
             val displayName = show.replace(dotUnderscoreRegex, " ").trim()
@@ -139,9 +208,10 @@ internal fun playlistTitles(source: Playlist, entries: List<FeedEntry>): List<Ti
     return singles + episodes.map { (key, items) ->
         val (group, normalized) = key
         val name = showNames.getValue(key)
+        val allowAnyHttp = items.any { allowHttp(it.first.id) }
         Title("iptv-show:${digest("$group/$normalized")}", Kind.SERIES, name,
             items.firstNotNullOfOrNull { it.first.image.takeIf(String::isNotEmpty) }.orEmpty(),
-            provider = "IPTV", group = group, allowHttp = source.allowHttp,
+            provider = "IPTV", group = group, allowHttp = allowAnyHttp,
             episodes = items.map { it.second }.sortedWith(compareBy({ it.season }, { it.number })), iptv = true)
     }
 }

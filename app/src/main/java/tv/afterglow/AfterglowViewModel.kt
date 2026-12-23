@@ -37,6 +37,8 @@ internal data class Details(
 
 internal class AfterglowViewModel(application: Application) : AndroidViewModel(application) {
     private val library = Library(application)
+    private val networkMonitor = NetworkMonitor(application)
+    val downloads = DownloadManager(application, viewModelScope)
     private val progressWrites = Mutex()
     private val recentWrites = Mutex()
     private val favoriteWrites = Mutex()
@@ -47,6 +49,7 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     private var dismissedPlaybackToken: Long? = null
 
     var ready by mutableStateOf(false); private set
+    var isOffline by mutableStateOf(networkMonitor.isOffline.value); private set
     var busy by mutableStateOf(false); private set
     var needsSetup by mutableStateOf(false); private set
     var setupErrors by mutableStateOf(emptyList<String>()); private set
@@ -71,6 +74,7 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     var liveGroup by mutableStateOf<String?>(null); private set
     var catalog by mutableStateOf<String?>(null); private set
     var classify by mutableStateOf(false); private set
+    var showDownloads by mutableStateOf(false); private set
     var recentSearches by mutableStateOf<List<String>>(emptyList()); private set
     var defaultQuality by mutableStateOf("1080p"); private set
     var defaultSubtitleLanguage by mutableStateOf("English"); private set
@@ -81,6 +85,11 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     var subtitleBgAlpha by mutableStateOf(0.72f); private set
 
     init {
+        viewModelScope.launch {
+            networkMonitor.isOffline.collect { offline ->
+                isOffline = offline
+            }
+        }
         viewModelScope.launch {
             try {
                 needsSetup = library.needsSetup()
@@ -124,8 +133,8 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         change("Couldn’t save setup. Try again.") {
             setupErrors = emptyList()
             val errors = mutableListOf<String>()
-            if (addIptv && local.playlist?.url != STARTER_IPTV) {
-                val imported = attempt { library.import(Playlist(STARTER_IPTV, allowHttp = true)) }
+            if (addIptv && local.playlists.none { it.url == STARTER_IPTV }) {
+                val imported = attempt { library.importPlaylist(local, Playlist(STARTER_IPTV, allowHttp = true)) }
                 if (imported != null) local = imported else errors += "Couldn’t import the public IPTV playlist."
             }
             if (addTorrentio && addons.none { it.url == STARTER_TORRENTIO.httpUrl()?.toString() }) {
@@ -220,6 +229,12 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         }
     }
 
+    override fun onCleared() {
+        networkMonitor.close()
+        downloads.close()
+        super.onCleared()
+    }
+
     fun go(next: Tab) {
         detailsJob?.cancel()
         sourceJob?.cancel()
@@ -229,10 +244,23 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         details = null
         sourceSetup = null
         classify = false
+        showDownloads = false
         notice = null
     }
 
-    fun openCatalog(id: String?) { catalog = id; notice = null }
+    fun openCatalog(id: String?) { catalog = id; showDownloads = false; notice = null }
+    fun openDownloads(show: Boolean) {
+        if (show) {
+            detailsJob?.cancel()
+            sourceJob?.cancel()
+            details = null
+            catalog = null
+            classify = false
+            sourceSetup = null
+        }
+        showDownloads = show
+        notice = null
+    }
     fun group(value: String?) { liveGroup = value }
     fun showGroups(show: Boolean) { classify = show; notice = null }
 
@@ -339,41 +367,64 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
         shelves = next
     }
 
-    fun importPlaylist(url: String, guide: String, http: Boolean, showGroups: Boolean) =
-        settingsChange(SettingsSection.IPTV, if (showGroups) "Importing IPTV feeds…" else "Refreshing IPTV feeds…",
-            "Couldn’t import the feeds. Check the URLs and try again.") {
-            val prior = local.playlist
-            val groups = prior?.groups?.takeIf { prior.url == url.httpUrl()?.toString() }.orEmpty()
-            val hadPlaylist = prior != null
-            local = library.import(Playlist(url.trim(), guide.trim(), http, groups))
+    fun importPlaylist(
+        url: String,
+        guide: String,
+        http: Boolean,
+        showGroups: Boolean,
+        editing: Playlist? = null,
+        success: () -> Unit = {}
+    ) =
+        settingsChange(
+            SettingsSection.IPTV,
+            if (editing != null) "Updating IPTV playlist…" else "Importing IPTV playlist…",
+            "Couldn’t import the feeds. Check the URLs and try again."
+        ) {
+            val target = Playlist(
+                url = url.trim(),
+                guide = guide.trim(),
+                allowHttp = http,
+                enabled = editing?.enabled ?: true
+            )
+            local = library.importPlaylist(local, target, replaceKey = editing?.key)
             liveGroup = null
-            classify = showGroups
-            if (hadPlaylist) "Playlist refreshed. ${local.entries.size} entries available."
-            else "Playlist imported. ${local.entries.size} entries available."
+            success()
+            if (showGroups) classify = true
+            val action = if (editing != null) "Playlist updated." else "Playlist added."
+            "$action ${local.entries.size} total entries across ${local.activeFeeds.size} active ${if (local.activeFeeds.size == 1) "playlist" else "playlists"}."
         }
 
-    fun setPlaylistHttp(enabled: Boolean) =
-        settingsChange(SettingsSection.IPTV, "Saving IPTV connection setting…", "Couldn’t save the IPTV connection setting.") {
-            local = library.setPlaylistHttp(local, enabled)
-            if (enabled) "HTTP allowed for this playlist." else "HTTPS required for this playlist."
-        }
-
-    fun refreshPlaylist() {
-        val playlist = local.playlist ?: return
-        importPlaylist(playlist.url, playlist.guide, playlist.allowHttp, false)
+    fun togglePlaylist(playlist: Playlist) = change("Couldn’t update the playlist.") {
+        val nextEnabled = !playlist.enabled
+        local = library.togglePlaylist(local, playlist.key)
+        liveGroup = null
+        notice = if (nextEnabled) "Enabled ${playlist.displayName}." else "Disabled ${playlist.displayName}."
     }
+
+    fun refreshPlaylist(playlist: Playlist) =
+        settingsChange(SettingsSection.IPTV, "Refreshing ${playlist.displayName}…", "Couldn’t refresh ${playlist.displayName}.") {
+            local = library.importPlaylist(local, playlist, replaceKey = playlist.key)
+            "Refreshed ${playlist.displayName}. ${local.entries.size} total entries available."
+        }
+
+    fun refreshAllPlaylists() =
+        settingsChange(SettingsSection.IPTV, "Refreshing IPTV playlists…", "Couldn’t refresh IPTV playlists.") {
+            val (updated, failed) = library.refreshAllPlaylists(local)
+            local = updated
+            if (failed > 0) "Some playlists couldn’t refresh. ${local.entries.size} entries still available."
+            else "All active playlists refreshed. ${local.entries.size} entries available."
+        }
 
     fun classify(group: String, kind: Kind) = change("Couldn’t save the playlist group.") {
         local = library.classify(local, group, kind)
         if (liveGroup == group && kind != Kind.LIVE) liveGroup = null
     }
 
-    fun removePlaylist() = change("Couldn’t remove the playlist.") {
-        library.removePlaylist()
-        local = LocalLibrary()
+    fun removePlaylist(playlist: Playlist) = change("Couldn’t remove the playlist.") {
+        local = library.removePlaylist(local, playlist.key)
         liveGroup = null
-        classify = false
-        notice = "Playlist removed."
+        if (!local.hasPlaylists) classify = false
+        notice = "Removed ${playlist.displayName}."
     }
 
     fun setPeerPlayback(enabled: Boolean) =
@@ -556,9 +607,10 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
 
     fun open(title: Title) {
         if (title.kind == Kind.LIVE) {
-            val entry = local.entryIndex[title.id.removePrefix("iptv:")] ?: return
+            val entryId = title.id.removePrefix("iptv:")
+            val entry = local.entryIndex[entryId] ?: return
             start(title, null, Source("IPTV", entry.title, entry.url, mime = entry.mime,
-                allowHttp = local.playlist?.allowHttp == true))
+                allowHttp = local.allowHttpFor(entryId), headers = entry.headers))
             return
         }
         detailsJob?.cancel()
@@ -681,18 +733,66 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
     fun hasSavedPlayableSource(title: Title, episode: Episode?): Boolean =
         savedPlayableSource(title, episode) != null
 
+    fun downloadedSource(title: Title, episode: Episode?): Source? {
+        val file = downloads.completedFile(title, episode) ?: return null
+        return Source(
+            provider = "Downloaded",
+            label = "Offline File",
+            url = android.net.Uri.fromFile(file).toString(),
+            allowHttp = true
+        )
+    }
+
+    fun isDownloaded(title: Title, episode: Episode?): Boolean =
+        downloads.completedFile(title, episode) != null
+
+    fun startDownload(title: Title, episode: Episode?, source: Source) {
+        if (source.isTorrent && !p2p) {
+            p2p = true
+            viewModelScope.launch { attempt { library.p2p(true) } }
+        }
+        downloads.startDownload(title, episode, source)
+    }
+
+    fun downloadOrPickSource(title: Title, episode: Episode?) {
+        if (title.kind == Kind.LIVE) return
+        val saved = savedPlayableSource(title, episode)
+        if (saved != null) {
+            startDownload(title, episode, saved)
+            return
+        }
+        viewModelScope.launch {
+            val found = attempt { library.sources(addons, local, title, episode) }.orEmpty()
+            val best = pickBestSource(found, defaultQuality, p2p)
+                ?: pickBestSource(found, defaultQuality, p2p = true)
+            if (best != null) {
+                startDownload(title, episode, best)
+            } else {
+                openSourcePickerFor(title, episode)
+            }
+        }
+    }
+
     fun playOrPickSources(title: Title, episode: Episode?, fromBeginning: Boolean = false) {
         val existing = getResume(title, episode)
+        val targetPos = when {
+            fromBeginning -> 0L
+            existing?.canResume == true -> existing.position
+            else -> 0L
+        }
+        val offlineSource = downloadedSource(title, episode)
+        if (offlineSource != null) {
+            start(title, episode, offlineSource, targetPos, reuse = !fromBeginning)
+            return
+        }
         val savedSource = savedPlayableSource(title, episode)
         if (savedSource != null) {
-            val targetPos = when {
-                fromBeginning -> 0L
-                existing?.canResume == true -> existing.position
-                else -> 0L
-            }
             start(title, episode, savedSource, targetPos, reuse = !fromBeginning)
         } else {
             targetResumePosition = if (fromBeginning) 0L else existing?.takeIf(Resume::canResume)?.position
+            if (details?.title?.key != title.key) {
+                details = Details(title, episode = episode, showSources = true, loading = false)
+            }
             pickSources(episode)
         }
     }
@@ -702,6 +802,12 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
             open(resume.title)
             return
         }
+        val targetPos = if (resume.canResume) resume.position else 0L
+        val offlineSource = downloadedSource(resume.title, resume.episode)
+        if (offlineSource != null) {
+            start(resume.title, resume.episode, offlineSource, targetPos, reuse = true)
+            return
+        }
         val savedSource = savedPlayableSource(resume.title, resume.episode)
         open(resume.title)
         if (savedSource != null) {
@@ -709,7 +815,7 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
                 resume.title,
                 resume.episode,
                 savedSource,
-                if (resume.canResume) resume.position else 0L,
+                targetPos,
                 reuse = true
             )
         }
@@ -717,6 +823,11 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
 
     fun resumePlayback(title: Title, resume: Resume, fromBeginning: Boolean = false) {
         val targetPos = if (fromBeginning) 0L else resume.position
+        val offlineSource = downloadedSource(title, resume.episode)
+        if (offlineSource != null) {
+            start(title, resume.episode, offlineSource, targetPos, reuse = !fromBeginning)
+            return
+        }
         val key = playbackKey(title, resume.episode)
         val savedSource = lastChosenSources[key] ?: resume.source
         if (savedSource != null && (savedSource.url != null || p2p)) {
@@ -776,6 +887,12 @@ internal class AfterglowViewModel(application: Application) : AndroidViewModel(a
 
     fun autoPlayNextEpisode(title: Title, nextEpisode: Episode) {
         val baseTitle = details?.title?.takeIf { it.key == title.key } ?: title
+        val offlineSource = downloadedSource(baseTitle, nextEpisode)
+        if (offlineSource != null) {
+            details = Details(baseTitle, loading = false)
+            start(baseTitle, nextEpisode, offlineSource, startPosition = 0L, reuse = false)
+            return
+        }
         val savedSource = savedPlayableSource(baseTitle, nextEpisode)
         if (savedSource != null) {
             details = Details(baseTitle, loading = false)

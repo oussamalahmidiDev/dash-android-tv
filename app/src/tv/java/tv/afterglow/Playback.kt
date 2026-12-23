@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -46,20 +47,30 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.roundToInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -79,6 +90,7 @@ import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -333,7 +345,7 @@ private fun Video(
         live && model.local.liveTitles.size > 1
     }
     val player = remember(prepared) {
-        makePlayer(context, prepared, initialPosition.takeUnless { live } ?: C.TIME_UNSET, model.audioPassthrough)
+        makePlayer(context, prepared, initialPosition.takeUnless { live } ?: C.TIME_UNSET, model.audioPassthrough, live = live)
     }
     var videoSize by remember(player) { mutableStateOf(VideoSize.UNKNOWN) }
     val quality = remember(videoSize, activeSource) {
@@ -816,6 +828,25 @@ private fun Video(
     }
 
     DisposableEffect(player, lifecycle) {
+        val liveRecovery = LiveRecoveryBudget()
+        var liveRecoveryJob: Job? = null
+        var liveHealthyJob: Job? = null
+        fun scheduleLiveRecovery(reason: String): Boolean {
+            if (!live) return false
+            val delayMs = liveRecovery.nextDelayMs(SystemClock.elapsedRealtime()) ?: return false
+            Log.w("AfterglowTorrent", "[LIVE_RECOVER] reason=$reason, delay=${delayMs}ms")
+            rebuffering = true
+            error = null
+            liveHealthyJob?.cancel()
+            liveRecoveryJob?.cancel()
+            liveRecoveryJob = coroutineScope.launch {
+                delay(delayMs)
+                player.seekToDefaultPosition()
+                player.prepare()
+                player.playWhenReady = true
+            }
+            return true
+        }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 player.pause()
@@ -829,6 +860,15 @@ private fun Video(
                 if (isPlaying && !hasPlayed) {
                     hasPlayed = true
                     latestStarted()
+                }
+                if (live) {
+                    liveHealthyJob?.cancel()
+                    if (isPlaying) {
+                        liveHealthyJob = coroutineScope.launch {
+                            delay(5_000L)
+                            liveRecovery.reset()
+                        }
+                    }
                 }
             }
 
@@ -844,6 +884,8 @@ private fun Video(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_BUFFERING) {
                     rebuffering = stage == Player.STATE_READY && player.playWhenReady
+                } else if (playbackState == Player.STATE_READY) {
+                    rebuffering = false
                 }
                 stage = playbackState
                 val stateName = when (playbackState) {
@@ -855,6 +897,7 @@ private fun Video(
                 }
                 Log.i("AfterglowTorrent", "[PLAYER_STATE] state=$stateName, isTorrent=${prepared.torrent}, playWhenReady=${player.playWhenReady}, pos=${player.currentPosition}ms")
                 if (playbackState == Player.STATE_ENDED) {
+                    if (scheduleLiveRecovery("STATE_ENDED")) return
                     ended = true
                     latestRecord(0, player.duration, true)
                     showControls()
@@ -862,7 +905,14 @@ private fun Video(
             }
 
             override fun onPlayerError(problem: PlaybackException) {
-                Log.e("AfterglowTorrent", "[PLAYER_ERROR] code=${problem.errorCode}, isTorrent=${prepared.torrent}, msg=${problem.message}", problem)
+                val httpErr = generateSequence<Throwable>(problem) { it.cause }
+                    .filterIsInstance<HttpDataSource.HttpDataSourceException>()
+                    .firstOrNull()
+                val specInfo = httpErr?.dataSpec?.let { " pos=${it.position} len=${it.length}" }.orEmpty()
+                Log.e("AfterglowTorrent", "[PLAYER_ERROR] code=${problem.errorCode}, isTorrent=${prepared.torrent}, msg=${problem.message}$specInfo", problem)
+                if (live && isRecoverableLiveError(problem.errorCode, playbackHttpStatusCode(problem))) {
+                    if (scheduleLiveRecovery("ERROR_${problem.errorCode}")) return
+                }
                 error = problem
                 trackType = null
                 showSourcePicker = false
@@ -919,6 +969,8 @@ private fun Video(
         }
         player.addListener(listener)
         onDispose {
+            liveRecoveryJob?.cancel()
+            liveHealthyJob?.cancel()
             lifecycle.removeObserver(observer)
             if (hasPlayed || player.currentPosition > 0) latestRecord(player.currentPosition, player.duration, ended)
             player.removeListener(listener)
@@ -1286,35 +1338,50 @@ private fun Video(
                                     )
                                     val previewTarget = seekPreview
                                     if (previewTarget != null) {
-                                        val deltaText = formatSeekDelta(previewTarget - seekOriginPosition)
+                                        val density = LocalDensity.current
+                                        val trackWidthPx = constraints.maxWidth
+                                        val pipeCenterPx = with(density) { (pipeX + pipeWidth / 2).toPx() }
+                                        val chipGapPx = with(density) { 6.dp.roundToPx() }
+                                        var chipSize by remember { mutableStateOf(IntSize.Zero) }
                                         val pillShape = RoundedCornerShape(999.dp)
-                                        val pillWidth = 88.dp
-                                        val pillX = (pipeX + pipeWidth / 2 - pillWidth / 2)
-                                            .coerceIn(0.dp, (maxWidth - pillWidth).coerceAtLeast(0.dp))
-                                        Row(
+                                        val deltaText = formatSeekDelta(previewTarget - seekOriginPosition)
+                                        val labelText = remember(previewTarget, deltaText) {
+                                            buildAnnotatedString {
+                                                withStyle(SpanStyle(color = Ink, fontWeight = FontWeight.Bold)) {
+                                                    append(formatPlaybackTime(previewTarget))
+                                                }
+                                                withStyle(SpanStyle(color = Ink.copy(alpha = 0.62f), fontWeight = FontWeight.SemiBold)) {
+                                                    append(" · $deltaText")
+                                                }
+                                            }
+                                        }
+                                        Box(
                                             Modifier
                                                 .align(Alignment.TopStart)
-                                                .offset(x = pillX, y = (-26).dp)
-                                                .widthIn(min = pillWidth)
+                                                .onSizeChanged { chipSize = it }
+                                                .offset {
+                                                    val maxOffsetX = (trackWidthPx - chipSize.width).coerceAtLeast(0)
+                                                    val x = (pipeCenterPx - chipSize.width / 2f).roundToInt().coerceIn(0, maxOffsetX)
+                                                    val y = -(chipSize.height + chipGapPx)
+                                                    IntOffset(x, y)
+                                                }
+                                                .alpha(if (chipSize.width > 0) 1f else 0f)
                                                 .shadow(8.dp, pillShape, clip = false)
                                                 .background(Porcelain, pillShape)
-                                                .padding(horizontal = 8.dp, vertical = 2.dp),
-                                            horizontalArrangement = Arrangement.Center,
-                                            verticalAlignment = Alignment.CenterVertically
+                                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                                            contentAlignment = Alignment.Center
                                         ) {
                                             Text(
-                                                formatPlaybackTime(previewTarget),
-                                                color = Ink,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1
-                                            )
-                                            Text(
-                                                " · $deltaText",
-                                                color = Ink.copy(alpha = 0.65f),
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1
+                                                text = labelText,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                textAlign = TextAlign.Center,
+                                                style = TextStyle(
+                                                    fontFamily = Inter,
+                                                    fontSize = 11.sp,
+                                                    lineHeight = 13.sp,
+                                                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                                )
                                             )
                                         }
                                     }

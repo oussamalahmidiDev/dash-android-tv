@@ -8,10 +8,15 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -119,7 +124,7 @@ private fun PhoneApp(model: AfterglowViewModel) {
     val resumeCatalog = Kind.entries.firstOrNull { continueCatalog(it) == model.catalog }
     val showAllResumes = model.catalog == continueCatalog(null)
     val onMainTabScreen = model.ready && !model.needsSetup && sourceSetup == null &&
-        detail == null && !model.classify && catalog == null && resumeCatalog == null && !showAllResumes
+        detail == null && !model.classify && !model.showDownloads && catalog == null && resumeCatalog == null && !showAllResumes
 
     val bottomClearance = when {
         onMainTabScreen && minimized -> 164.dp
@@ -147,6 +152,10 @@ private fun PhoneApp(model: AfterglowViewModel) {
                     model.classify -> {
                         BackHandler { model.showGroups(false) }
                         GroupsScreen(model)
+                    }
+                    model.showDownloads -> {
+                        BackHandler { model.openDownloads(false) }
+                        DownloadsScreen(model)
                     }
                     catalog != null || resumeCatalog != null || showAllResumes -> {
                         BackHandler { model.openCatalog(null) }
@@ -182,6 +191,23 @@ private fun PhoneApp(model: AfterglowViewModel) {
                     }
                 }
             }
+        }
+
+        val completedOfflineCount = model.downloads.completedList.size
+        AnimatedVisibility(
+            visible = model.isOffline && model.ready && (playback == null || minimized),
+            enter = fadeIn(tween(180)) + slideInVertically(tween(180)) { -it / 2 },
+            exit = fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it / 2 },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = if (onMainTabScreen) 64.dp else 12.dp, start = PhoneMargin, end = PhoneMargin)
+        ) {
+            PhoneOfflineBanner(
+                offlineCount = completedOfflineCount,
+                showDownloadsAction = completedOfflineCount > 0 && !model.showDownloads,
+                onOpenDownloads = { model.openDownloads(true) }
+            )
         }
 
         if (playback != null) {
@@ -235,6 +261,8 @@ private val TopBarGradient = Brush.verticalGradient(
 
 @Composable
 private fun PhoneTopBar(model: AfterglowViewModel, modifier: Modifier = Modifier) {
+    val activeDownloads = model.downloads.activeCount
+    val totalDownloads = model.downloads.completedList.size + activeDownloads
     Row(
         modifier
             .fillMaxWidth()
@@ -249,6 +277,32 @@ private fun PhoneTopBar(model: AfterglowViewModel, modifier: Modifier = Modifier
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Box {
+                PhoneIconAction(
+                    icon = TvGlyph.DOWNLOAD,
+                    label = if (totalDownloads > 0) "Downloads ($totalDownloads)" else "Downloads",
+                    primary = model.showDownloads,
+                    onClick = { model.openDownloads(true) }
+                )
+                if (totalDownloads > 0) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 2.dp, y = (-2).dp)
+                            .background(if (activeDownloads > 0) Glacier else Porcelain, CircleShape)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (totalDownloads > 99) "99+" else "$totalDownloads",
+                            color = Ink,
+                            fontSize = 9.sp,
+                            lineHeight = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
             PhoneIconAction(
                 icon = TvGlyph.SEARCH,
                 label = "Search",
@@ -261,6 +315,51 @@ private fun PhoneTopBar(model: AfterglowViewModel, modifier: Modifier = Modifier
                 primary = model.tab == Tab.SETTINGS,
                 onClick = { model.go(Tab.SETTINGS) }
             )
+        }
+    }
+}
+
+@Composable
+private fun PhoneOfflineBanner(
+    offlineCount: Int,
+    showDownloadsAction: Boolean,
+    onOpenDownloads: () -> Unit
+) {
+    val amber = DownloadAmber
+    Surface(
+        shape = CircleShape,
+        color = Color(0xEC16181D),
+        border = BorderStroke(1.dp, amber.copy(alpha = 0.55f)),
+        shadowElevation = 8.dp
+    ) {
+        Row(
+            Modifier.padding(start = 13.dp, end = if (showDownloadsAction) 6.dp else 13.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Glyph(TvGlyph.OFFLINE, amber, Modifier.size(15.dp))
+            Text(
+                "You’re offline",
+                color = Porcelain,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+            if (showDownloadsAction) {
+                Surface(
+                    onClick = onOpenDownloads,
+                    shape = CircleShape,
+                    color = Porcelain.copy(alpha = 0.14f)
+                ) {
+                    Text(
+                        "Downloads ($offlineCount)",
+                        color = Porcelain,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                    )
+                }
+            }
         }
     }
 }
@@ -462,6 +561,7 @@ internal fun CatalogScreen(shelf: Shelf, model: AfterglowViewModel) {
     val favorites = remember(model.favorites) { model.favorites.mapTo(hashSetOf(), Title::key) }
     val ranked = shelf.id.startsWith("ranked/")
     val bottomPadding = LocalBottomChromePadding.current
+    var menuTarget by remember { mutableStateOf<Title?>(null) }
     BoxWithConstraints(Modifier.fillMaxSize().background(BrowseBackground)) {
         val gap = 12.dp
         val gridWidth = (maxWidth - PhoneMargin * 2).coerceAtLeast(1.dp)
@@ -483,17 +583,23 @@ internal fun CatalogScreen(shelf: Shelf, model: AfterglowViewModel) {
                     PhoneIconAction(TvGlyph.BACK, "Back") { model.openCatalog(null) }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Heading(shelf.name, size = 24)
-                        Muted("${shelf.titles.size} titles · Long-press to favorite", size = 12)
+                        Muted("${shelf.titles.size} titles · Long-press for options", size = 12)
                     }
                 }
             }
             itemsIndexed(shelf.titles, key = { _, title -> title.key }) { index, title ->
                 val favorite = FavoriteAction(title.key in favorites) { model.toggleFavorite(title) }
+                val latest = model.latestTitleProgress(title)
+                val dlState = if (title.kind == Kind.MOVIE) model.downloads.state(title, null) else null
                 PortraitCard(
                     title = title,
                     width = cardWidth,
                     rank = if (ranked) index + 1 else null,
-                    favorite = favorite
+                    favorite = favorite,
+                    watched = latest?.isWatched == true,
+                    downloadState = dlState,
+                    onLongClick = { menuTarget = title },
+                    onLongClickLabel = "Options"
                 ) { model.open(title) }
             }
             if (shelf.nextOffset != null) {
@@ -512,6 +618,63 @@ internal fun CatalogScreen(shelf: Shelf, model: AfterglowViewModel) {
                     Muted(notice)
                 }
             }
+        }
+        menuTarget?.let { target ->
+            val resolvedResume = model.latestTitleProgress(target)
+            val isFav = target.key in favorites
+            val dlState = if (target.kind == Kind.MOVIE) model.downloads.state(target, null) else null
+            PhoneCardActionSheet(
+                title = target,
+                episode = resolvedResume?.episode,
+                resume = resolvedResume,
+                downloadState = dlState,
+                isFavorite = isFav,
+                inContinueWatching = model.continueWatching.any { it.title.key == target.key },
+                onPlay = {
+                    menuTarget = null
+                    if (resolvedResume != null && resolvedResume.canResume) {
+                        model.openContinueWatching(resolvedResume)
+                    } else if (target.kind == Kind.MOVIE) {
+                        model.playOrPickSources(target, null)
+                    } else {
+                        model.open(target)
+                    }
+                },
+                onPlayFromBeginning = if (resolvedResume != null && resolvedResume.canResume && target.kind != Kind.LIVE) ({
+                    menuTarget = null
+                    model.resumePlayback(target, resolvedResume, fromBeginning = true)
+                }) else null,
+                onChooseSource = if (target.kind == Kind.MOVIE) ({
+                    menuTarget = null
+                    model.openSourcePickerFor(target, null)
+                }) else null,
+                onStartDownload = if (target.kind == Kind.MOVIE) ({
+                    menuTarget = null
+                    model.downloadOrPickSource(target, null)
+                }) else null,
+                onCancelDownload = if (target.kind == Kind.MOVIE) ({
+                    menuTarget = null
+                    model.downloads.cancelDownload(target, null)
+                }) else null,
+                onDeleteDownload = if (target.kind == Kind.MOVIE) ({
+                    menuTarget = null
+                    model.downloads.deleteCompleted(target, null)
+                }) else null,
+                onToggleFavorite = {
+                    menuTarget = null
+                    model.toggleFavorite(target)
+                },
+                onToggleWatched = if (target.kind == Kind.MOVIE) ({
+                    menuTarget = null
+                    if (resolvedResume?.isWatched == true) model.markUnwatched(target, null)
+                    else model.markWatched(target, null)
+                }) else null,
+                onRemoveContinue = {
+                    menuTarget = null
+                    model.removeFromContinueWatching(target)
+                },
+                onDismiss = { menuTarget = null }
+            )
         }
     }
 }

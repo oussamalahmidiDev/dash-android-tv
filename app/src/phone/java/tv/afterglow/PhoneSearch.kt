@@ -296,7 +296,16 @@ internal fun SearchScreen(model: AfterglowViewModel) {
                                         model.open(title)
                                     }
                                 } else {
-                                    PortraitCard(title, group.cardWidth, rank = null, favorite = favorite) {
+                                    val latest = model.latestTitleProgress(title)
+                                    val dlState = if (title.kind == Kind.MOVIE) model.downloads.state(title, null) else null
+                                    PortraitCard(
+                                        title = title,
+                                        width = group.cardWidth,
+                                        rank = null,
+                                        favorite = favorite,
+                                        watched = latest?.isWatched == true,
+                                        downloadState = dlState
+                                    ) {
                                         if (model.query.isNotBlank()) model.addRecentSearch(model.query)
                                         model.open(title)
                                     }

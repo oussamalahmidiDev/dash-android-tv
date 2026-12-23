@@ -13,16 +13,61 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import java.util.concurrent.ConcurrentHashMap
 
-@Serializable
 internal data class LocalLibrary(
-    val playlist: Playlist? = null, val entries: List<FeedEntry> = emptyList(),
-    val guide: List<Program> = emptyList()
+    val feeds: List<ImportedPlaylist> = emptyList(),
+    val groups: Map<String, Kind> = emptyMap()
 ) {
-    val titles by lazy { playlist?.let { playlistTitles(it, entries) }.orEmpty() }
-    val liveTitles by lazy { titles.filter { it.kind == Kind.LIVE } }
-    val entryIndex by lazy { entries.associateBy(FeedEntry::id) }
-    val schedule by lazy { guide.groupBy(Program::channel) }
-    val channelIndex by lazy { liveTitles.associateBy(Title::id) }
+    val playlists: List<Playlist> get() = feeds.map(ImportedPlaylist::playlist)
+    val hasPlaylists: Boolean get() = feeds.isNotEmpty()
+    val activeFeeds: List<ImportedPlaylist> get() = feeds.filter { it.playlist.enabled }
+
+    val entries: List<FeedEntry> by lazy {
+        val merged = LinkedHashMap<String, FeedEntry>()
+        for (feed in activeFeeds) {
+            for (entry in feed.entries) {
+                merged[entry.id] = entry
+            }
+        }
+        merged.values.toList()
+    }
+
+    val entryAllowHttp: Map<String, Boolean> by lazy {
+        val map = HashMap<String, Boolean>()
+        for (feed in activeFeeds) {
+            val allow = feed.playlist.allowHttp
+            for (entry in feed.entries) {
+                map[entry.id] = allow
+            }
+        }
+        map
+    }
+
+    val guide: List<Program> by lazy {
+        activeFeeds.flatMap(ImportedPlaylist::guide).distinct().sortedBy(Program::start)
+    }
+
+    val titles: List<Title> by lazy {
+        if (activeFeeds.isEmpty()) emptyList()
+        else playlistTitles(groups, entries) { entryAllowHttp[it] == true }
+    }
+
+    val liveTitles: List<Title> by lazy { titles.filter { it.kind == Kind.LIVE } }
+    val entryIndex: Map<String, FeedEntry> by lazy { entries.associateBy(FeedEntry::id) }
+    val schedule: Map<String, List<Program>> by lazy { guide.groupBy(Program::channel) }
+    val channelIndex: Map<String, Title> by lazy { liveTitles.associateBy(Title::id) }
+
+    fun allowHttpFor(entryId: String): Boolean = entryAllowHttp[entryId] == true
+
+    fun warmUp() {
+        entries
+        entryAllowHttp
+        guide
+        titles
+        liveTitles
+        entryIndex
+        schedule
+        channelIndex
+    }
 }
 
 internal data class SavedLibrary(
@@ -56,14 +101,9 @@ internal class Library(context: Context) {
     suspend fun completeSetup() = io { store.change("setup-completed" to json.encodeToString(true)) }
 
     suspend fun restore(): SavedLibrary = io {
-        val local = LocalLibrary(store.load("playlist"), store.load("entries") ?: emptyList(),
-            store.load("guide") ?: emptyList())
+        val local = restoreLocal()
         // Build large indexes on the IO dispatcher before publishing the library.
-        local.titles
-        local.liveTitles
-        local.entryIndex
-        local.schedule
-        local.channelIndex
+        local.warmUp()
         val recents = store.load<List<RecentChannel>>("recent-channel-history")
             ?: store.load<List<String>>("recent-channels").orEmpty().mapIndexed { index, id ->
                 RecentChannel(id, -index.toLong())
@@ -93,54 +133,151 @@ internal class Library(context: Context) {
         return addons
     }
 
-    suspend fun import(source: Playlist): LocalLibrary = io {
+    private suspend fun restoreLocal(): LocalLibrary {
+        val savedPlaylists = store.load<List<Playlist>>("playlists")
+        if (savedPlaylists != null) {
+            val groups = store.load<Map<String, Kind>>("playlist-groups")
+                ?: savedPlaylists.fold(emptyMap()) { acc, pl -> acc + pl.groups }
+            val feeds = savedPlaylists.map { pl ->
+                val entries = store.load<List<FeedEntry>>("playlist-entries/${pl.key}") ?: emptyList()
+                val guide = store.load<List<Program>>("playlist-guide/${pl.key}") ?: emptyList()
+                ImportedPlaylist(pl.copy(groups = emptyMap()), entries, guide)
+            }
+            return LocalLibrary(feeds, groups)
+        }
+        val legacyPlaylist = store.load<Playlist>("playlist") ?: return LocalLibrary()
+        val legacyEntries = store.load<List<FeedEntry>>("entries") ?: emptyList()
+        val legacyGuide = store.load<List<Program>>("guide") ?: emptyList()
+        val migratedPlaylist = legacyPlaylist.copy(groups = emptyMap(), enabled = true)
+        val migratedGroups = legacyPlaylist.groups
+        val local = LocalLibrary(listOf(ImportedPlaylist(migratedPlaylist, legacyEntries, legacyGuide)), migratedGroups)
+        store.change(
+            "playlists" to json.encodeToString(listOf(migratedPlaylist)),
+            "playlist-groups" to json.encodeToString(migratedGroups),
+            "playlist-entries/${migratedPlaylist.key}" to json.encodeToString(legacyEntries),
+            "playlist-guide/${migratedPlaylist.key}" to json.encodeToString(legacyGuide),
+            "playlist" to null,
+            "entries" to null,
+            "guide" to null
+        )
+        return local
+    }
+
+    private fun fetchPlaylistFeed(source: Playlist): ImportedPlaylist {
         val url = Network.checked(source.url, source.allowHttp)
         val entries = Network.fetch(url, source.allowHttp) { response ->
             val body = response.body ?: throw FeedError("The playlist is empty.")
             openFeed(body.byteStream(), 48L * 1024 * 1024).reader().use { parseM3u(it, response.request.url) }
         }
-        val guide = if (source.guide.isBlank()) emptyList() else {
-            val guideUrl = Network.checked(source.guide, source.allowHttp)
+        val guideTrimmed = source.guide.trim()
+        val guide = if (guideTrimmed.isBlank()) emptyList() else {
+            val guideUrl = Network.checked(guideTrimmed, source.allowHttp)
             val channels = entries.mapNotNullTo(hashSetOf()) { it.channelId.takeIf(String::isNotBlank) }
             Network.fetch(guideUrl, source.allowHttp) { response ->
                 val body = response.body ?: throw FeedError("The guide is empty.")
                 openFeed(body.byteStream(), 128L * 1024 * 1024).use { parseXmltv(it, channels) }
             }
         }
-        val actual = source.copy(url = url.toString())
-        val local = LocalLibrary(actual, entries, guide)
-        local.titles
-        local.liveTitles
-        local.entryIndex
-        local.schedule
-        local.channelIndex
-        store.change("playlist" to json.encodeToString(actual), "entries" to json.encodeToString(entries),
-            "guide" to json.encodeToString(guide))
-        local
+        val actual = source.copy(url = url.toString(), guide = guideTrimmed, groups = emptyMap())
+        return ImportedPlaylist(actual, entries, guide)
+    }
+
+    suspend fun importPlaylist(
+        local: LocalLibrary,
+        source: Playlist,
+        replaceKey: String? = null
+    ): LocalLibrary = io {
+        val imported = fetchPlaylistFeed(source)
+        val newKey = imported.playlist.key
+        val nextFeeds = buildList {
+            var replaced = false
+            for (existing in local.feeds) {
+                val existingKey = existing.playlist.key
+                if (existingKey == replaceKey || (replaceKey == null && existingKey == newKey)) {
+                    if (!replaced) {
+                        add(imported)
+                        replaced = true
+                    }
+                } else if (existingKey != newKey) {
+                    add(existing)
+                }
+            }
+            if (!replaced) add(imported)
+        }
+        val result = LocalLibrary(nextFeeds, local.groups)
+        result.warmUp()
+        val changes = mutableListOf<Pair<String, String?>>(
+            "playlists" to json.encodeToString(result.playlists),
+            "playlist-groups" to json.encodeToString(result.groups),
+            "playlist-entries/$newKey" to json.encodeToString(imported.entries),
+            "playlist-guide/$newKey" to json.encodeToString(imported.guide)
+        )
+        if (replaceKey != null && replaceKey != newKey) {
+            changes += "playlist-entries/$replaceKey" to null
+            changes += "playlist-guide/$replaceKey" to null
+        }
+        store.change(*changes.toTypedArray())
+        result
+    }
+
+    suspend fun refreshAllPlaylists(local: LocalLibrary): Pair<LocalLibrary, Int> = io {
+        var failed = 0
+        val changes = mutableListOf<Pair<String, String?>>()
+        val nextFeeds = local.feeds.map { feed ->
+            if (!feed.playlist.enabled) return@map feed
+            val refreshed = attempt { fetchPlaylistFeed(feed.playlist) }
+            if (refreshed == null) {
+                failed++
+                feed
+            } else {
+                val key = refreshed.playlist.key
+                changes += "playlist-entries/$key" to json.encodeToString(refreshed.entries)
+                changes += "playlist-guide/$key" to json.encodeToString(refreshed.guide)
+                refreshed
+            }
+        }
+        val result = LocalLibrary(nextFeeds, local.groups)
+        result.warmUp()
+        if (changes.isNotEmpty()) {
+            changes += "playlists" to json.encodeToString(result.playlists)
+            store.change(*changes.toTypedArray())
+        }
+        result to failed
+    }
+
+    suspend fun togglePlaylist(local: LocalLibrary, key: String): LocalLibrary = io {
+        val nextFeeds = local.feeds.map { feed ->
+            if (feed.playlist.key == key) feed.copy(playlist = feed.playlist.copy(enabled = !feed.playlist.enabled))
+            else feed
+        }
+        val result = LocalLibrary(nextFeeds, local.groups)
+        result.warmUp()
+        store.change("playlists" to json.encodeToString(result.playlists))
+        result
     }
 
     suspend fun classify(local: LocalLibrary, group: String, kind: Kind): LocalLibrary = io {
-        val previous = local.playlist ?: return@io local
-        savePlaylist(local, previous.copy(groups = previous.groups + (group to kind)))
+        if (!local.hasPlaylists) return@io local
+        val updatedGroups = local.groups + (group to kind)
+        val result = local.copy(groups = updatedGroups)
+        result.warmUp()
+        store.change("playlist-groups" to json.encodeToString(updatedGroups))
+        result
     }
 
-    suspend fun setPlaylistHttp(local: LocalLibrary, enabled: Boolean): LocalLibrary = io {
-        val previous = local.playlist ?: return@io local
-        savePlaylist(local, previous.copy(allowHttp = enabled))
+    suspend fun removePlaylist(local: LocalLibrary, key: String): LocalLibrary = io {
+        val nextFeeds = local.feeds.filterNot { it.playlist.key == key }
+        val nextGroups = if (nextFeeds.isEmpty()) emptyMap() else local.groups
+        val result = LocalLibrary(nextFeeds, nextGroups)
+        result.warmUp()
+        store.change(
+            "playlists" to json.encodeToString(result.playlists),
+            "playlist-groups" to json.encodeToString(nextGroups),
+            "playlist-entries/$key" to null,
+            "playlist-guide/$key" to null
+        )
+        result
     }
-
-    private suspend fun savePlaylist(local: LocalLibrary, updated: Playlist): LocalLibrary {
-        val result = local.copy(playlist = updated)
-        result.titles
-        result.liveTitles
-        result.entryIndex
-        result.schedule
-        result.channelIndex
-        store.change("playlist" to json.encodeToString(updated))
-        return result
-    }
-
-    suspend fun removePlaylist() = io { store.change("playlist" to null, "entries" to null, "guide" to null) }
     suspend fun install(url: String, http: Boolean) = io { stremio.install(url, http) }
 
     suspend fun saveAddons(addons: List<Addon>, shelves: List<Shelf>) = io {
@@ -254,9 +391,10 @@ internal class Library(context: Context) {
             }
         }
         if (title.iptv) {
-            val entry = local.entryIndex[id.removePrefix("iptv:")] ?: return@io emptyList()
+            val entryId = id.removePrefix("iptv:")
+            val entry = local.entryIndex[entryId] ?: return@io emptyList()
             val sources = listOf(Source("IPTV", entry.title, url = entry.url, mime = entry.mime,
-                allowHttp = local.playlist?.allowHttp == true))
+                allowHttp = local.allowHttpFor(entryId), headers = entry.headers))
             onBatch?.invoke(sources, 1)
             return@io sources
         }

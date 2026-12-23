@@ -24,6 +24,7 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.decoder.ffmpeg.FfmpegLibrary
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -33,6 +34,8 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import okhttp3.Request
 import java.io.File
 import java.util.Locale
@@ -97,7 +100,21 @@ internal fun sniffStreamMimeType(finalUrlPath: String, contentType: String?, bod
 }
 
 internal fun direct(context: Context, source: Source, useCache: Boolean = true): Prepared {
-    val url = Network.checked(checkNotNull(source.url), source.allowHttp)
+    val rawUrl = checkNotNull(source.url)
+    if (rawUrl.startsWith("file://", ignoreCase = true) || rawUrl.startsWith("/")) {
+        val uri = if (rawUrl.startsWith("/")) Uri.fromFile(File(rawUrl)) else Uri.parse(rawUrl)
+        val path = uri.path
+        if (path.isNullOrBlank() || !File(path).isFile) {
+            throw FeedError("This downloaded file is no longer available on this device.")
+        }
+        val item = MediaItem.Builder()
+            .setUri(uri)
+            .setMimeType(source.mime)
+            .setSubtitleConfigurations(subtitleConfigurations(source))
+            .build()
+        return Prepared(item, DefaultDataSource.Factory(context))
+    }
+    val url = Network.checked(rawUrl, source.allowHttp)
     val userAgent = effectiveStreamUserAgent(source.headers)
     val client = Network.client(source.allowHttp).newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -306,9 +323,70 @@ internal fun shouldAllowAudioPassthrough(
     return !(delegateSupportsPcm && hasMediaCodecDecoder)
 }
 
+internal fun hasFfmpegAudioDecoder(mimeType: String?): Boolean {
+    if (mimeType.isNullOrBlank()) return false
+    return try {
+        FfmpegLibrary.isAvailable() && FfmpegLibrary.supportsFormat(mimeType)
+    } catch (_: Throwable) {
+        false
+    }
+}
+
+internal fun isRecoverableLiveError(errorCode: Int, httpStatusCode: Int? = null): Boolean = when (errorCode) {
+    PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,
+    PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+    PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED -> true
+    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+        httpStatusCode == null || httpStatusCode == 404 || httpStatusCode == 408 || httpStatusCode == 429 || httpStatusCode >= 500
+    else -> false
+}
+
+internal fun playbackHttpStatusCode(error: PlaybackException): Int? =
+    generateSequence<Throwable>(error) { it.cause }
+        .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+        .firstOrNull()
+        ?.responseCode
+
+internal class LiveRecoveryBudget(
+    private val maxAttemptsInWindow: Int = 5,
+    private val windowMs: Long = 60_000L
+) {
+    private val attemptTimestamps = ArrayDeque<Long>()
+
+    fun nextDelayMs(nowMs: Long): Long? {
+        while (attemptTimestamps.isNotEmpty() && nowMs - attemptTimestamps.first() > windowMs) {
+            attemptTimestamps.removeFirst()
+        }
+        if (attemptTimestamps.size >= maxAttemptsInWindow) return null
+        attemptTimestamps.addLast(nowMs)
+        return when (attemptTimestamps.size) {
+            1 -> 250L
+            2 -> 750L
+            3 -> 1_500L
+            else -> 2_500L
+        }
+    }
+
+    fun reset() {
+        attemptTimestamps.clear()
+    }
+}
+
+private class LiveLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(6) {
+    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+        val baseDelay = super.getRetryDelayMsFor(loadErrorInfo)
+        if (baseDelay == C.TIME_UNSET) return C.TIME_UNSET
+        return minOf(loadErrorInfo.errorCount * 500L, 3_000L)
+    }
+}
+
 /**
- * Prefers MediaCodec PCM decoding over compressed HDMI passthrough whenever the device can decode
- * the stream locally so system volume and player attenuation remain responsive across all titles.
+ * Prefers MediaCodec or bundled FFmpeg PCM decoding over compressed HDMI passthrough whenever the
+ * device can decode the stream locally so system volume and player attenuation remain responsive.
  */
 private class PcmPreferredAudioSink(
     private val context: Context,
@@ -327,13 +405,16 @@ private class PcmPreferredAudioSink(
         val key = "$mime:$channels:$sampleRate"
         return formatSupportCache.getOrPut(key) {
             val pcmSupported = delegate.supportsFormat(Util.getPcmFormat(C.ENCODING_PCM_16BIT, channels, sampleRate))
-            val hasDecoder = if (!pcmSupported) false else try {
-                MediaCodecUtil.getDecoderInfosSoftMatch(MediaCodecSelector.DEFAULT, format, false, false)
-                    .any { info ->
-                        try { info.isFormatSupported(context, format) } catch (_: Exception) { false }
-                    }
-            } catch (_: Exception) {
-                false
+            val hasDecoder = if (!pcmSupported) false else {
+                val hasMediaCodec = try {
+                    MediaCodecUtil.getDecoderInfosSoftMatch(MediaCodecSelector.DEFAULT, format, false, false)
+                        .any { info ->
+                            try { info.isFormatSupported(context, format) } catch (_: Exception) { false }
+                        }
+                } catch (_: Exception) {
+                    false
+                }
+                hasMediaCodec || hasFfmpegAudioDecoder(mime)
             }
             shouldAllowAudioPassthrough(
                 isRawOrUnknown = false,
@@ -358,7 +439,13 @@ private class PcmPreferredAudioSink(
     }
 }
 
-internal fun makePlayer(context: Context, media: Prepared, position: Long, audioPassthrough: Boolean = false): ExoPlayer {
+internal fun makePlayer(
+    context: Context,
+    media: Prepared,
+    position: Long,
+    audioPassthrough: Boolean = false,
+    live: Boolean = false
+): ExoPlayer {
     val loadControl = DefaultLoadControl.Builder()
         .setBufferDurationsMs(
             /* minBufferMs = */ ForwardBufferMinMs,
@@ -381,7 +468,9 @@ internal fun makePlayer(context: Context, media: Prepared, position: Long, audio
     }
 
     val renderersFactory = if (audioPassthrough) {
-        DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
     } else {
         object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
@@ -393,7 +482,9 @@ internal fun makePlayer(context: Context, media: Prepared, position: Long, audio
                     ?: return null
                 return PcmPreferredAudioSink(context, delegate)
             }
-        }.setEnableDecoderFallback(true)
+        }
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
     }
 
     val player = ExoPlayer.Builder(context, renderersFactory)
@@ -408,7 +499,9 @@ internal fun makePlayer(context: Context, media: Prepared, position: Long, audio
         .setUsage(C.USAGE_MEDIA)
         .build()
     player.setAudioAttributes(audioAttributes, true)
-    val factory = DefaultMediaSourceFactory(media.factory)
+    val factory = DefaultMediaSourceFactory(media.factory).apply {
+        if (live) setLoadErrorHandlingPolicy(LiveLoadErrorHandlingPolicy())
+    }
     player.setMediaSource(factory.createMediaSource(media.item), position)
     player.playWhenReady = true
     player.prepare()
@@ -443,6 +536,8 @@ internal fun formatAudioTrackLabel(format: Format, index: Int): String {
         MimeTypes.AUDIO_OPUS -> "Opus"
         MimeTypes.AUDIO_FLAC -> "FLAC"
         MimeTypes.AUDIO_MPEG -> "MP3"
+        MimeTypes.AUDIO_MPEG_L1 -> "MP1"
+        MimeTypes.AUDIO_MPEG_L2 -> "MP2"
         MimeTypes.AUDIO_VORBIS -> "Vorbis"
         MimeTypes.AUDIO_RAW -> "PCM"
         else -> null

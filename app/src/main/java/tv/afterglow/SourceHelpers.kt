@@ -26,6 +26,13 @@ private val subtitleHintPattern = Regex(
     RegexOption.IGNORE_CASE
 )
 private val infoHashPattern = Regex("""xt=urn:btih:([0-9a-fA-F]{40}|[A-Za-z2-7]{32})""", RegexOption.IGNORE_CASE)
+private val metadataInlineStripPattern = Regex(
+    """(?:👤|💾|⚙️?|🔍|🛰️?|📝|🎧|🌐|🇬🇧|🇺🇸|🇫🇷|🇪🇸|🇩🇪|🇮🇹|🇵🇹|🇷🇺|🇮🇳|🇦🇪|🇲🇦|🇸🇦|🇯🇵|🇰🇷|🇨🇳|🇧🇷|🇵🇱|🇳🇱|🇹🇷|⭐).*$"""
+)
+private val sourceMetaPrefixPattern = Regex(
+    """\b(?:Source|Seeds?|Seeders?|Size|Subtitles?)\s*:.*$""",
+    RegexOption.IGNORE_CASE
+)
 
 internal fun sourceQuality(source: Source): String? {
     val value = qualityPattern.find(source.label + " " + source.description)?.value?.lowercase(Locale.ROOT)
@@ -105,6 +112,38 @@ internal fun Source.originName(): String? {
 
 internal fun Source.hasSubtitles(): Boolean =
     subtitles.isNotEmpty() || subtitleHintPattern.containsMatchIn("$label $description")
+
+internal fun Source.cleanedReleaseTitle(): String {
+    val cleanLines = description
+        .lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .mapNotNull { line ->
+            val stripped = sourceMetaPrefixPattern.replace(
+                metadataInlineStripPattern.replace(line, ""),
+                ""
+            ).trim(' ', '·', '•', '|', '-', '/', '\t')
+            stripped.takeIf(String::isNotEmpty)
+        }
+        .toList()
+    return if (cleanLines.size >= 2) cleanLines.last() else cleanLines.firstOrNull().orEmpty()
+}
+
+internal fun Source.extraLabelTags(): String {
+    val q = sourceQuality(this)?.lowercase(Locale.ROOT)
+    return label
+        .split('·', '•', '|', '\n')
+        .map { it.trim() }
+        .filter { token ->
+            if (token.isEmpty()) return@filter false
+            val lower = token.lowercase(Locale.ROOT)
+            if (lower == provider.lowercase(Locale.ROOT)) return@filter false
+            if (q != null && (lower == q || (q == "4k" && lower == "2160p"))) return@filter false
+            if (lower == "direct stream" || lower == "torrent") return@filter false
+            true
+        }
+        .joinToString(" · ")
+}
 
 private fun String.magnetInfoHash(): String? =
     infoHashPattern.find(this)?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)

@@ -1,3 +1,27 @@
+# DASH 3.0.1 — Mobile Parity, Offline Downloads, Offline Indicator & macOS Edition
+
+DASH 3.0.1 aligns the **Android Phone** edition with DASH TV v3.0, adds **offline downloads** matching the macOS app, introduces a native **macOS** desktop app (`DASH-3.0.1-arm64.dmg`), adds **multiple IPTV playlist** support and **FFmpeg audio decoding**, and adds a live **Offline indicator** across all three platforms.
+
+## 📱 Android Phone Alignment with TV v3.0
+- **Cards, Badges & Action Sheets:** Long-press any movie, show, Continue Watching card, or episode row to open a native bottom action sheet (`Play/Resume`, `Play from beginning`, `Choose source`, `Download/Cancel/Delete`, `Favorites`, `Mark as watched/unwatched`, `Remove from Continue Watching`). Portrait cards now display `year · genre`, watched checkmarks, and download badges; Continue Watching cards use episode thumbnails and full-width progress bars; Spotlight titles render full-color logos with a quick Watch/Play Offline action.
+- **Redesigned Source Picker & Cards:** Added quality filter chips, `CC` filter, sort controls (`Best`, `Seeds`, `Size`), refresh button, and `Last used` highlight bar. Source cards now display cleaned release titles, preferred-quality stars, and structured seed, file size, origin, and CC badges.
+- **Playback Parity:** Added automatic default audio language selection, automatic source failover + **"Try next source"** error recovery, **Up Next** 10-second auto-play countdown card, **Live Subtitle Sync** floating bar, torrent peer/seed/speed buffering stats, and upgraded in-player source picker.
+- **Settings Parity:** Added **Default audio language** and **Source failover** options under **Settings → Advanced**.
+
+## ⬇️ Offline Downloads (Android & macOS)
+- **Fast Multi-Threaded HTTP & Torrent Downloads:** Supports 6-segment parallel HTTP range downloads (with automatic single-stream fallback) and `jlibtorrent` file-priority downloads with metadata cache reuse, persistent download queues with auto-resume on launch, and direct offline playback (`file://`).
+- **Circular Download Controls & Downloads Screen:** Apple TV / macOS-style circular download buttons on title details, episode rows, and source cards, plus a dedicated **Downloads** screen in the top bar showing active transfers and available offline titles.
+
+## 📡 Offline Indicator (Android TV, Android Phone & macOS)
+- **Live Connectivity Detection:** Uses Android `ConnectivityManager` (`NET_CAPABILITY_INTERNET` + `NET_CAPABILITY_VALIDATED`) and macOS `NWPathMonitor` to detect offline state automatically.
+- **Platform-Native Indicators:** Displays a non-intrusive `Offline` pill on Android TV, a `You're offline` banner with a one-tap `Downloads` shortcut on Android Phone, and an `Offline` toolbar pill + sidebar status card on macOS.
+
+## 🖥️ macOS Edition, Multi-IPTV & FFmpeg Audio
+- **Native macOS App (`DASH-3.0.1-arm64.dmg`):** SwiftUI app powered by `libmpv` and `libtorrent-rasterbar` with Spotlight browsing, source filtering, downloads, Picture-in-Picture, and external player support.
+- **Multiple IPTV Playlists & FFmpeg Decoder:** Manage multiple M3U/XMLTV playlists independently (enable/disable, edit, refresh, merge) and decode additional audio formats via bundled `media3-ffmpeg-decoder`.
+
+---
+
 # DASH 2.1.0 — Android Phone Edition
 
 DASH 2.1.0 introduces a dedicated **Android Phone** build (`tv.afterglow.phone`) alongside the existing **Android TV** build (`tv.afterglow`), sharing 100% of the core Stremio, IPTV/XMLTV, Torrent, Room encryption, and Media3 audio/subtitle engine while delivering a touch-first mobile UI.

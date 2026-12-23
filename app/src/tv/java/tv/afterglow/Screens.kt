@@ -101,8 +101,11 @@ internal fun LiveScreen(model: AfterglowViewModel) {
         }
         if (channels.isEmpty()) {
             Column(Modifier.padding(horizontal = Rail), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                Muted(if (local.playlist == null) "Add an IPTV playlist to tune live channels."
-                else "Set at least one playlist group to Live TV to see channels here.")
+                Muted(when {
+                    !local.hasPlaylists -> "Add an IPTV playlist to tune live channels."
+                    local.activeFeeds.isEmpty() -> "Enable an IPTV playlist in Settings to see channels here."
+                    else -> "Set at least one playlist group to Live TV to see channels here."
+                })
                 Action("Open Settings", TvGlyph.SETTINGS, preferred = true, primary = true) { model.go(Tab.SETTINGS) }
             }
         } else {
@@ -216,16 +219,15 @@ internal fun SettingsScreen(
     val sectionEntry = remember { FocusRequester() }
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
-    val playlist = model.local.playlist
-    var playlistUrl by remember(playlist?.url) { mutableStateOf(playlist?.url.orEmpty()) }
-    var guideUrl by remember(playlist?.guide) { mutableStateOf(playlist?.guide.orEmpty()) }
-    var newPlaylistHttp by rememberSaveable(playlist != null) { mutableStateOf(false) }
-    val playlistHttp = playlist?.allowHttp ?: newPlaylistHttp
+    var playlistUrl by remember { mutableStateOf("") }
+    var guideUrl by remember { mutableStateOf("") }
+    var playlistHttp by rememberSaveable { mutableStateOf(false) }
+    var editingPlaylist by remember { mutableStateOf<Playlist?>(null) }
+    var confirmRemovePlaylistKey by remember { mutableStateOf<String?>(null) }
     var addonUrl by remember { mutableStateOf("") }
     var addonHttp by rememberSaveable { mutableStateOf(false) }
     var editingAddon by remember { mutableStateOf<Addon?>(null) }
     var confirm by remember { mutableStateOf(false) }
-    var confirmPlaylistRemoval by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
     var resetFailed by remember { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -278,10 +280,15 @@ internal fun SettingsScreen(
             }
             when (section) {
                 SettingsSection.IPTV -> {
+                    val isEditingPlaylist = editingPlaylist != null
+                    val feeds = model.local.feeds
                     item("iptv-title") {
-                        Heading("IPTV playlist", size = 23)
-                        Muted(if (playlist == null) "Enter your playlist URL and an optional XMLTV guide URL."
-                        else "${model.local.entries.size} entries imported. Classify groups to organize live TV and on-demand titles.")
+                        Heading(if (isEditingPlaylist) "Edit IPTV playlist" else "IPTV playlists", size = 23)
+                        Muted(when {
+                            isEditingPlaylist -> "Update the playlist URL, XMLTV guide URL, or connection security for ${editingPlaylist?.displayName.orEmpty()}."
+                            feeds.isEmpty() -> "Add one or more M3U playlist URLs and optional XMLTV guides. Multiple playlists merge automatically."
+                            else -> "${model.local.entries.size} merged entries across ${model.local.activeFeeds.size} of ${feeds.size} ${if (feeds.size == 1) "playlist" else "playlists"}. Add another URL below to merge more channels."
+                        })
                     }
                     item("iptv-fields") {
                         Row(Modifier.focusRequester(sectionEntry), horizontalArrangement = Arrangement.spacedBy(15.dp)) {
@@ -291,29 +298,97 @@ internal fun SettingsScreen(
                                 Modifier.weight(1f), url = true)
                         }
                     }
-                    item("iptv-toggles") {
+                    item("iptv-controls") {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Action(if (playlistHttp) "HTTP allowed" else "HTTPS only",
                                 if (playlistHttp) TvGlyph.UNLOCK else TvGlyph.LOCK, "settings/m3u-http", enabled = !model.busy) {
-                                if (playlist == null) newPlaylistHttp = !playlistHttp
-                                else model.setPlaylistHttp(!playlistHttp)
+                                playlistHttp = !playlistHttp
+                            }
+                            Action(if (isEditingPlaylist) "Save" else "Add playlist",
+                                if (isEditingPlaylist) TvGlyph.CHECK else TvGlyph.DOWNLOAD, "settings/m3u-import",
+                                enabled = !model.busy && playlistUrl.isNotBlank(), primary = true) {
+                                keyboard?.hide()
+                                val current = editingPlaylist
+                                model.importPlaylist(playlistUrl, guideUrl, playlistHttp, showGroups = false, editing = current) {
+                                    editingPlaylist = null
+                                    playlistUrl = ""
+                                    guideUrl = ""
+                                    playlistHttp = false
+                                    confirmRemovePlaylistKey = null
+                                }
+                            }
+                            if (isEditingPlaylist) {
+                                Action("Cancel", TvGlyph.CLOSE, "settings/m3u-cancel-edit", enabled = !model.busy) {
+                                    editingPlaylist = null
+                                    playlistUrl = ""
+                                    guideUrl = ""
+                                    playlistHttp = false
+                                }
                             }
                         }
                     }
-                    item("iptv-controls") {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Action(if (playlist == null) "Import playlist" else "Save and import", TvGlyph.DOWNLOAD, "settings/m3u-import",
-                                enabled = !model.busy && playlistUrl.isNotBlank(), primary = true) {
-                                keyboard?.hide()
-                                model.importPlaylist(playlistUrl, guideUrl, playlistHttp, true)
-                            }
-                            if (playlist != null) {
+                    if (feeds.isNotEmpty()) {
+                        item("iptv-actions") {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Action("Classify groups", TvGlyph.GRID, "settings/classify", enabled = !model.busy) { model.showGroups(true) }
-                                Action("Refresh", TvGlyph.RETRY, "settings/m3u-refresh", enabled = !model.busy, onClick = model::refreshPlaylist)
-                                Action(if (confirmPlaylistRemoval) "Confirm removal" else "Remove", TvGlyph.TRASH, "settings/m3u-remove",
-                                    enabled = !model.busy) {
-                                    if (confirmPlaylistRemoval) model.removePlaylist()
-                                    confirmPlaylistRemoval = !confirmPlaylistRemoval
+                                Action("Refresh all", TvGlyph.RETRY, "settings/m3u-refresh-all",
+                                    enabled = !model.busy && model.local.activeFeeds.isNotEmpty(), onClick = model::refreshAllPlaylists)
+                            }
+                        }
+                        items(feeds, key = { it.playlist.key }) { feed ->
+                            val pl = feed.playlist
+                            val confirming = confirmRemovePlaylistKey == pl.key
+                            Row(Modifier.fillMaxWidth().background(Slate).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(pl.displayName, color = if (pl.enabled) Porcelain else Fog, fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (!pl.enabled) {
+                                            Text("(Disabled)", color = Fog, fontSize = 12.sp)
+                                        }
+                                    }
+                                    val guideSuffix = if (pl.guide.isNotBlank()) "  /  EPG (${feed.guide.size})" else ""
+                                    Muted("${feed.entries.size} entries  /  ${if (pl.allowHttp) "HTTP allowed" else "HTTPS only"}$guideSuffix", size = 12)
+                                    Muted(pl.url, size = 11, maxLines = 1)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Action(if (pl.enabled) "Disable" else "Enable",
+                                        if (pl.enabled) TvGlyph.LOCK else TvGlyph.UNLOCK,
+                                        "settings/playlist-toggle/${pl.key}", enabled = !model.busy) {
+                                        confirmRemovePlaylistKey = null
+                                        model.togglePlaylist(pl)
+                                    }
+                                    Action("Refresh", TvGlyph.RETRY, "settings/playlist-refresh/${pl.key}", enabled = !model.busy) {
+                                        confirmRemovePlaylistKey = null
+                                        model.refreshPlaylist(pl)
+                                    }
+                                    Action("Edit", TvGlyph.EDIT, "settings/playlist-edit/${pl.key}", enabled = !model.busy) {
+                                        confirmRemovePlaylistKey = null
+                                        editingPlaylist = pl
+                                        playlistUrl = pl.url
+                                        guideUrl = pl.guide
+                                        playlistHttp = pl.allowHttp
+                                        coroutineScope.launch {
+                                            listState.animateScrollToItem(0)
+                                            withFrameNanos { }
+                                            sectionEntry.tryFocus()
+                                        }
+                                    }
+                                    Action(if (confirming) "Confirm" else "Remove", TvGlyph.TRASH,
+                                        "settings/playlist-remove/${pl.key}", enabled = !model.busy) {
+                                        if (confirming) {
+                                            if (editingPlaylist?.key == pl.key) {
+                                                editingPlaylist = null
+                                                playlistUrl = ""
+                                                guideUrl = ""
+                                                playlistHttp = false
+                                            }
+                                            confirmRemovePlaylistKey = null
+                                            model.removePlaylist(pl)
+                                        } else {
+                                            confirmRemovePlaylistKey = pl.key
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -588,7 +663,7 @@ private fun SettingsFeedback(status: SettingsStatus, modifier: Modifier = Modifi
 @Composable
 internal fun GroupsScreen(model: AfterglowViewModel) {
     val entries = remember(model.local) { model.local.entries.groupingBy(FeedEntry::group).eachCount().entries.sortedBy { it.key } }
-    val groups = model.local.playlist?.groups.orEmpty()
+    val groups = model.local.groups
     LazyColumn(Modifier.fillMaxSize().background(Ink), contentPadding = PaddingValues(start = Rail, top = 26.dp, end = Rail, bottom = 56.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {

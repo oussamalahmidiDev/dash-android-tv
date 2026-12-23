@@ -51,7 +51,7 @@ internal fun FeaturedCarousel(model: AfterglowViewModel, titles: List<Title>, he
             val initial = titles[page]
             var title by remember(initial) { mutableStateOf(initial) }
             LaunchedEffect(initial) {
-                if (initial.provider == cinemetaDefault.name && initial.logo.isBlank()) {
+                if (!initial.iptv && initial.logo.isBlank()) {
                     title = model.featuredDetails(initial)
                 }
             }
@@ -76,6 +76,12 @@ internal fun FeaturedCarousel(model: AfterglowViewModel, titles: List<Title>, he
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         PhoneAction("View details", TvGlyph.NEXT, primary = true) { model.open(title) }
+                        if (title.kind == Kind.MOVIE) {
+                            val isOffline = model.isDownloaded(title, null)
+                            PhoneAction(if (isOffline) "Play offline" else "Watch", TvGlyph.PLAY) {
+                                model.playOrPickSources(title, null)
+                            }
+                        }
                         PhoneIconAction(
                             icon = if (favorite) TvGlyph.CHECK else TvGlyph.ADD,
                             label = if (favorite) "Remove from favorites" else "Add to favorites"
@@ -147,7 +153,7 @@ internal fun SpotlightTitle(title: Title, compact: Boolean = false) {
                     .semantics { if (logoReady) { heading(); contentDescription = title.name } },
                 ContentScale.Fit,
                 Alignment.BottomStart,
-                ColorFilter.tint(Porcelain),
+                colorFilter = null,
                 onLoaded = { logoReady = true }
             )
         }

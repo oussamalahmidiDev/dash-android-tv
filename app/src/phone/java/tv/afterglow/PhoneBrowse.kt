@@ -92,6 +92,8 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
         }
     }
     var removal by remember { mutableStateOf<String?>(null) }
+    var menuTarget by remember { mutableStateOf<Pair<Title, Resume?>?>(null) }
+    val favoriteKeys = remember(model.favorites) { model.favorites.mapTo(hashSetOf(), Title::key) }
     val bottomPadding = LocalBottomChromePadding.current
 
     BoxWithConstraints(Modifier.fillMaxSize().background(BrowseBackground)) {
@@ -120,11 +122,14 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
                     ShelfStrip(gap) {
                         itemsIndexed(progress.take(30), key = { _, resume -> resume.title.key }) { _, resume ->
                             val titleKey = resume.title.key
+                            val isOffline = model.isDownloaded(resume.title, resume.episode)
                             ContinueCard(
                                 resume = resume,
                                 width = landscapeWidth,
+                                isOffline = isOffline,
                                 confirming = removal == titleKey,
                                 onRequestRemove = { removal = titleKey },
+                                onLongPress = { menuTarget = resume.title to resume },
                                 onCancel = { removal = null },
                                 onRemove = {
                                     removal = null
@@ -147,11 +152,19 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
                 BrowseShelf("Favorites") {
                     ShelfStrip(gap) {
                         itemsIndexed(favorites, key = { _, title -> title.key }) { _, title ->
+                            val latest = model.latestTitleProgress(title)
+                            val dlState = if (title.kind == Kind.MOVIE) model.downloads.state(title, null) else null
                             PortraitCard(
                                 title = title,
                                 width = portraitWidth,
                                 rank = null,
-                                favorite = FavoriteAction(true) { model.toggleFavorite(title) }
+                                favorite = FavoriteAction(true) { model.toggleFavorite(title) },
+                                watched = latest?.isWatched == true,
+                                downloadState = dlState,
+                                onLongClick = {
+                                    menuTarget = title to model.continueWatching.firstOrNull { it.title.key == title.key }
+                                },
+                                onLongClickLabel = "Options"
                             ) { model.open(title) }
                         }
                     }
@@ -203,7 +216,20 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
                 BrowseShelf(label) {
                     ShelfStrip(gap) {
                         itemsIndexed(categoryTitles.take(30), key = { _, title -> title.key }) { _, title ->
-                            PortraitCard(title, portraitWidth, null) { model.open(title) }
+                            val latest = model.latestTitleProgress(title)
+                            val dlState = if (title.kind == Kind.MOVIE) model.downloads.state(title, null) else null
+                            PortraitCard(
+                                title = title,
+                                width = portraitWidth,
+                                rank = null,
+                                favorite = if (title.key in favoriteKeys) FavoriteAction(true) { model.toggleFavorite(title) } else null,
+                                watched = latest?.isWatched == true,
+                                downloadState = dlState,
+                                onLongClick = {
+                                    menuTarget = title to model.continueWatching.firstOrNull { it.title.key == title.key }
+                                },
+                                onLongClickLabel = "Options"
+                            ) { model.open(title) }
                         }
                     }
                 }
@@ -213,10 +239,19 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
                 BrowseShelf(shelf.name, onOpen = { model.openCatalog(shelf.id) }) {
                     ShelfStrip(gap) {
                         itemsIndexed(shelf.titles.take(24), key = { _, title -> title.key }) { index, title ->
+                            val latest = model.latestTitleProgress(title)
+                            val dlState = if (title.kind == Kind.MOVIE) model.downloads.state(title, null) else null
                             PortraitCard(
                                 title = title,
                                 width = portraitWidth,
-                                rank = if (ranked) index + 1 else null
+                                rank = if (ranked) index + 1 else null,
+                                favorite = if (title.key in favoriteKeys) FavoriteAction(true) { model.toggleFavorite(title) } else null,
+                                watched = latest?.isWatched == true,
+                                downloadState = dlState,
+                                onLongClick = {
+                                    menuTarget = title to model.continueWatching.firstOrNull { it.title.key == title.key }
+                                },
+                                onLongClickLabel = "Options"
                             ) { model.open(title) }
                         }
                         if (!ranked && activeCategory == "All" && (shelf.titles.size > 12 || shelf.nextOffset != null)) {
@@ -242,6 +277,66 @@ internal fun BrowseScreen(model: AfterglowViewModel, shelves: List<Shelf>, kind:
                     ) { model.go(Tab.SETTINGS) }
                 }
             }
+        }
+        menuTarget?.let { (targetTitle, targetResume) ->
+            val resolvedResume = targetResume ?: model.latestTitleProgress(targetTitle)
+            val isFav = targetTitle.key in favoriteKeys
+            val inContinue = progress.any { it.title.key == targetTitle.key }
+            val dlEpisode = if (targetTitle.kind == Kind.MOVIE) null else resolvedResume?.episode
+            val canDownload = targetTitle.kind == Kind.MOVIE || dlEpisode != null
+            val dlState = if (canDownload) model.downloads.state(targetTitle, dlEpisode) else null
+            PhoneCardActionSheet(
+                title = targetTitle,
+                episode = resolvedResume?.episode,
+                resume = resolvedResume,
+                downloadState = dlState,
+                isFavorite = isFav,
+                inContinueWatching = inContinue,
+                onPlay = {
+                    menuTarget = null
+                    if (resolvedResume != null && resolvedResume.canResume) {
+                        model.openContinueWatching(resolvedResume)
+                    } else if (targetTitle.kind == Kind.MOVIE) {
+                        model.playOrPickSources(targetTitle, null)
+                    } else {
+                        model.open(targetTitle)
+                    }
+                },
+                onPlayFromBeginning = if (resolvedResume != null && resolvedResume.canResume && targetTitle.kind != Kind.LIVE) ({
+                    menuTarget = null
+                    model.resumePlayback(targetTitle, resolvedResume, fromBeginning = true)
+                }) else null,
+                onChooseSource = if (targetTitle.kind != Kind.LIVE && (targetTitle.kind == Kind.MOVIE || resolvedResume?.episode != null)) ({
+                    menuTarget = null
+                    model.openSourcePickerFor(targetTitle, resolvedResume?.episode)
+                }) else null,
+                onStartDownload = if (canDownload) ({
+                    menuTarget = null
+                    model.downloadOrPickSource(targetTitle, dlEpisode)
+                }) else null,
+                onCancelDownload = if (canDownload) ({
+                    menuTarget = null
+                    model.downloads.cancelDownload(targetTitle, dlEpisode)
+                }) else null,
+                onDeleteDownload = if (canDownload) ({
+                    menuTarget = null
+                    model.downloads.deleteCompleted(targetTitle, dlEpisode)
+                }) else null,
+                onToggleFavorite = {
+                    menuTarget = null
+                    model.toggleFavorite(targetTitle)
+                },
+                onToggleWatched = if (targetTitle.kind != Kind.LIVE && (targetTitle.kind == Kind.MOVIE || resolvedResume?.episode != null)) ({
+                    menuTarget = null
+                    if (resolvedResume?.isWatched == true) model.markUnwatched(targetTitle, resolvedResume.episode)
+                    else model.markWatched(targetTitle, resolvedResume?.episode)
+                }) else null,
+                onRemoveContinue = if (inContinue) ({
+                    menuTarget = null
+                    model.removeFromContinueWatching(targetTitle)
+                }) else null,
+                onDismiss = { menuTarget = null }
+            )
         }
     }
 }
@@ -327,7 +422,11 @@ internal fun PortraitCard(
     rank: Int?,
     modifier: Modifier = Modifier,
     favorite: FavoriteAction? = null,
+    watched: Boolean = false,
+    downloadState: ActiveDownloadState? = null,
     height: Dp = width * 1.5f,
+    onLongClick: (() -> Unit)? = favorite?.toggle,
+    onLongClickLabel: String? = if (onLongClick != null && favorite == null) "Options" else favorite?.label,
     open: () -> Unit
 ) {
     ArtworkCard(
@@ -337,6 +436,9 @@ internal fun PortraitCard(
         height = height,
         open = open,
         favorite = favorite,
+        watched = watched,
+        onLongClick = onLongClick,
+        onLongClickLabel = onLongClickLabel,
         modifier = modifier
     ) {
         if (rank != null) {
@@ -348,6 +450,23 @@ internal fun PortraitCard(
                 lineHeight = 40.sp,
                 fontWeight = FontWeight.Bold
             )
+        } else if (downloadState != null && downloadState.phase !is DownloadPhase.Idle) {
+            Box(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .padding(7.dp)
+                    .background(Ink.copy(alpha = 0.72f), CircleShape)
+                    .padding(3.dp)
+            ) {
+                CircularDownloadControl(
+                    state = downloadState,
+                    diameter = 22.dp,
+                    tint = Glacier,
+                    onStart = open,
+                    onCancel = open,
+                    onPlayDownloaded = open
+                )
+            }
         }
         Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
@@ -364,8 +483,9 @@ internal fun PortraitCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
-            title.genre.takeIf(String::isNotBlank)?.let {
-                Text(it, color = Color(0xFFD0D0D0), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val sub = listOf(title.year, title.genre).filter(String::isNotBlank).joinToString(" · ")
+            if (sub.isNotBlank()) {
+                Text(sub, color = Color(0xFFD0D0D0), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -375,8 +495,10 @@ internal fun PortraitCard(
 private fun ContinueCard(
     resume: Resume,
     width: Dp,
+    isOffline: Boolean = false,
     confirming: Boolean,
     onRequestRemove: () -> Unit,
+    onLongPress: () -> Unit = onRequestRemove,
     onCancel: () -> Unit,
     onRemove: () -> Unit,
     open: () -> Unit
@@ -425,15 +547,32 @@ private fun ContinueCard(
         }
         return
     }
+    val cardArt = resume.episode?.thumbnail?.takeIf(String::isNotBlank)
+        ?: title.backdrop.ifBlank { title.poster }
     ArtworkCard(
         title = title,
-        artwork = title.backdrop.ifBlank { title.poster },
+        artwork = cardArt,
         width = width,
         height = height,
         open = open,
-        onLongClick = onRequestRemove,
-        onLongClickLabel = "Remove from Continue Watching"
+        onLongClick = onLongPress,
+        onLongClickLabel = "Options"
     ) {
+        if (isOffline) {
+            Row(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .padding(7.dp)
+                    .background(Ink.copy(alpha = 0.72f), CircleShape)
+                    .border(1.dp, DownloadGreen.copy(alpha = 0.65f), CircleShape)
+                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Glyph(TvGlyph.CHECK, DownloadGreen, Modifier.size(11.dp))
+                Text("Offline", color = Porcelain, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
         Box(
             Modifier
                 .align(Alignment.TopEnd)
@@ -449,7 +588,7 @@ private fun ContinueCard(
         }
         Column(
             Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Text(
                 title.name,
@@ -461,17 +600,7 @@ private fun ContinueCard(
                 overflow = TextOverflow.Ellipsis
             )
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Glyph(TvGlyph.PLAY, Porcelain, Modifier.size(12.dp))
-                resume.duration?.takeIf { it > 0 }?.let { duration ->
-                    Box(Modifier.width(26.dp).height(4.dp).background(Color.White.copy(alpha = .28f), RoundedCornerShape(2.dp))) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth((resume.position.toDouble() / duration).toFloat().coerceIn(0f, 1f))
-                                .fillMaxHeight()
-                                .background(Porcelain, RoundedCornerShape(2.dp))
-                        )
-                    }
-                }
+                Glyph(if (title.kind == Kind.LIVE) TvGlyph.LIVE else TvGlyph.PLAY, Porcelain, Modifier.size(12.dp))
                 Text(
                     resumeCaption(resume),
                     color = Color(0xFFD0D0D0),
@@ -480,6 +609,17 @@ private fun ContinueCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+            resume.duration?.takeIf { it > 0 && title.kind != Kind.LIVE }?.let { duration ->
+                val frac = (resume.position.toDouble() / duration).toFloat().coerceIn(0.03f, 1f)
+                Box(Modifier.fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = .26f), RoundedCornerShape(2.dp))) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth(frac)
+                            .fillMaxHeight()
+                            .background(Porcelain, RoundedCornerShape(2.dp))
+                    )
+                }
             }
         }
     }
@@ -494,6 +634,7 @@ private fun ArtworkCard(
     open: () -> Unit,
     modifier: Modifier = Modifier,
     favorite: FavoriteAction? = null,
+    watched: Boolean = false,
     onLongClick: (() -> Unit)? = favorite?.toggle,
     onLongClickLabel: String? = favorite?.label,
     content: @Composable BoxScope.() -> Unit
@@ -526,16 +667,28 @@ private fun ArtworkCard(
         }
         Box(Modifier.fillMaxSize().background(CardGradient))
         content()
-        if (favorite?.isFavorite == true) {
+        if (watched) {
             Box(
                 Modifier
                     .align(Alignment.TopEnd)
                     .padding(7.dp)
-                    .size(28.dp)
+                    .size(24.dp)
+                    .background(Ink.copy(alpha = 0.84f), CircleShape)
+                    .border(1.dp, Porcelain.copy(alpha = 0.42f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Glyph(TvGlyph.CHECK, Porcelain, Modifier.size(13.dp))
+            }
+        } else if (favorite?.isFavorite == true) {
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(7.dp)
+                    .size(26.dp)
                     .background(Porcelain, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                Glyph(TvGlyph.STAR_FILLED, Ink, Modifier.size(16.dp))
+                Glyph(TvGlyph.STAR_FILLED, Ink, Modifier.size(15.dp))
             }
         }
     }
@@ -599,6 +752,7 @@ private fun Modifier.favoriteState(favorite: FavoriteAction?): Modifier =
 @Composable
 internal fun ContinueScreen(progress: List<Resume>, model: AfterglowViewModel) {
     var removal by remember { mutableStateOf<String?>(null) }
+    var menuResume by remember { mutableStateOf<Resume?>(null) }
     val bottomPadding = LocalBottomChromePadding.current
     BoxWithConstraints(Modifier.fillMaxSize().background(BrowseBackground)) {
         val gap = 14.dp
@@ -621,7 +775,7 @@ internal fun ContinueScreen(progress: List<Resume>, model: AfterglowViewModel) {
                     PhoneIconAction(TvGlyph.BACK, "Back") { model.openCatalog(null) }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Heading("Continue Watching", size = 24)
-                        Muted("Pick up where you left off", size = 12)
+                        Muted("Pick up where you left off · Long-press for options", size = 12)
                     }
                 }
             }
@@ -630,8 +784,10 @@ internal fun ContinueScreen(progress: List<Resume>, model: AfterglowViewModel) {
                 ContinueCard(
                     resume = resume,
                     width = cardWidth,
+                    isOffline = model.isDownloaded(resume.title, resume.episode),
                     confirming = removal == titleKey,
                     onRequestRemove = { removal = titleKey },
+                    onLongPress = { menuResume = resume },
                     onCancel = { removal = null },
                     onRemove = {
                         removal = null
@@ -640,6 +796,56 @@ internal fun ContinueScreen(progress: List<Resume>, model: AfterglowViewModel) {
                     open = { model.openContinueWatching(resume) }
                 )
             }
+        }
+        menuResume?.let { target ->
+            val isFav = model.favorites.any { it.key == target.title.key }
+            val canDownload = target.title.kind != Kind.LIVE && (target.title.kind == Kind.MOVIE || target.episode != null)
+            val dlState = if (canDownload) model.downloads.state(target.title, target.episode) else null
+            PhoneCardActionSheet(
+                title = target.title,
+                episode = target.episode,
+                resume = target,
+                downloadState = dlState,
+                isFavorite = isFav,
+                inContinueWatching = true,
+                onPlay = {
+                    menuResume = null
+                    model.openContinueWatching(target)
+                },
+                onPlayFromBeginning = if (target.canResume && target.title.kind != Kind.LIVE) ({
+                    menuResume = null
+                    model.resumePlayback(target.title, target, fromBeginning = true)
+                }) else null,
+                onChooseSource = if (target.title.kind != Kind.LIVE) ({
+                    menuResume = null
+                    model.openSourcePickerFor(target.title, target.episode)
+                }) else null,
+                onStartDownload = if (canDownload) ({
+                    menuResume = null
+                    model.downloadOrPickSource(target.title, target.episode)
+                }) else null,
+                onCancelDownload = if (canDownload) ({
+                    menuResume = null
+                    model.downloads.cancelDownload(target.title, target.episode)
+                }) else null,
+                onDeleteDownload = if (canDownload) ({
+                    menuResume = null
+                    model.downloads.deleteCompleted(target.title, target.episode)
+                }) else null,
+                onToggleFavorite = {
+                    menuResume = null
+                    model.toggleFavorite(target.title)
+                },
+                onToggleWatched = if (target.title.kind != Kind.LIVE) ({
+                    menuResume = null
+                    model.markWatched(target.title, target.episode)
+                }) else null,
+                onRemoveContinue = {
+                    menuResume = null
+                    model.removeFromContinueWatching(target.title)
+                },
+                onDismiss = { menuResume = null }
+            )
         }
     }
 }

@@ -8,7 +8,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -362,6 +367,22 @@ private fun TvApp(model: AfterglowViewModel) {
                 }
             }
         }
+        val onMainTabs = model.ready && !model.needsSetup && sourceSetup == null &&
+            detail == null && !model.classify && catalog == null && resumeCatalog == null && !showAllResumes
+        AnimatedVisibility(
+            visible = model.isOffline && model.ready && (playback == null || minimized),
+            enter = fadeIn(tween(180)) + slideInVertically(tween(180)) { -it / 2 },
+            exit = fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it / 2 },
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(
+                    top = 18.dp,
+                    end = if (onMainTabs && minimized) BrowseRail + 108.dp else BrowseRail
+                )
+                .zIndex(5f)
+        ) {
+            TvOfflinePill()
+        }
         if (playback != null) {
             val miniShape = RoundedCornerShape(12.dp)
             val frame = if (minimized) {
@@ -686,6 +707,29 @@ private fun Navigation(
                 IconAction(TvGlyph.CLOSE, "Close playback", "nav/close-player", onClick = model::exitPlayback)
             }
         }
+    }
+}
+
+@Composable
+private fun TvOfflinePill(modifier: Modifier = Modifier) {
+    val amber = Color(0xFFFFB266)
+    Row(
+        modifier
+            .clip(CircleShape)
+            .background(Color(0xE816181D))
+            .border(1.dp, amber.copy(alpha = 0.55f), CircleShape)
+            .padding(horizontal = 13.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Glyph(TvGlyph.OFFLINE, amber, Modifier.size(15.dp))
+        Text(
+            "Offline",
+            color = Porcelain,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
+        )
     }
 }
 

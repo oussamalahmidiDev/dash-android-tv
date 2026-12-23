@@ -14,13 +14,24 @@ internal enum class Kind(val label: String) {
 @Serializable
 internal data class Playlist(
     val url: String, val guide: String = "", val allowHttp: Boolean = false,
-    val groups: Map<String, Kind> = emptyMap()
-)
+    val groups: Map<String, Kind> = emptyMap(), val enabled: Boolean = true
+) {
+    val key get() = digest(url)
+    val displayName get() = playlistDisplayName(url)
+}
 
 @Serializable
 internal data class FeedEntry(
     val id: String, val title: String, val url: String, val group: String,
-    val channelId: String = "", val image: String = "", val mime: String? = null
+    val channelId: String = "", val image: String = "", val mime: String? = null,
+    val headers: Map<String, String> = emptyMap()
+)
+
+@Serializable
+internal data class ImportedPlaylist(
+    val playlist: Playlist,
+    val entries: List<FeedEntry> = emptyList(),
+    val guide: List<Program> = emptyList()
 )
 
 @Serializable
@@ -88,7 +99,11 @@ internal data class Source(
     val mime: String? = null, val subtitles: List<Subtitle> = emptyList(),
     val allowHttp: Boolean = false, val headers: Map<String, String> = emptyMap(),
     val description: String = "", val seeds: Int? = null
-)
+) {
+    val sourceId: String get() = digest("$provider|$label|${url.orEmpty()}|${magnet.orEmpty()}|${fileIndex ?: -1}")
+    val isTorrent: Boolean get() = url == null && !magnet.isNullOrBlank()
+    val isDirect: Boolean get() = !url.isNullOrBlank()
+}
 
 @Serializable
 internal data class Shelf(val id: String, val name: String, val kind: Kind, val titles: List<Title>,
@@ -156,6 +171,16 @@ internal fun kindFor(type: String) = when (type) { "movie" -> Kind.MOVIE; "serie
 
 private val HEX_CHARS = "0123456789abcdef".toCharArray()
 private val sha256Digest = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+
+internal fun playlistDisplayName(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    if (trimmed == STARTER_IPTV) return "IPTV.org"
+    val parsed = trimmed.httpUrl() ?: return trimmed
+    val host = parsed.host
+    val file = parsed.pathSegments.lastOrNull { it.isNotBlank() }.orEmpty()
+    val generic = file.lowercase() in setOf("index.m3u", "index.m3u8", "playlist.m3u", "playlist.m3u8", "get.php")
+    return if (file.isNotBlank() && !generic) "$file · $host" else host
+}
 
 internal fun digest(value: String): String {
     val md = sha256Digest.get() ?: MessageDigest.getInstance("SHA-256")
